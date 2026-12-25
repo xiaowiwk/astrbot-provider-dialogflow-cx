@@ -13,13 +13,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import io
 import ipaddress
+import json
 import re
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
+import uuid
 import wave
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from html.parser import HTMLParser
@@ -116,6 +119,7 @@ _OCR_UNAVAILABLE = False
 
 _SEARCH_TAG_RE = re.compile(r"\[SEARCH:\s*([^\]]+)\]", re.IGNORECASE)
 _READ_TAG_RE = re.compile(r"\[READ:\s*(https?://[^\s\]]+)\]", re.IGNORECASE)
+_TOOL_CALL_PREFIX_RE = re.compile(r"\[TOOL_CALL:\s*", re.IGNORECASE)
 _AUTO_SEARCH_INSTRUCTION = (
     "【自主联网搜索与读全篇能力】当你遇到不懂的新词/热梗、不确定的事实，或用户问到实时信息（天气/新闻/价格/最新版本）时，"
     "不要瞎编，请只输出一行 `[SEARCH: 简短精准的搜索关键词]`，系统会自动搜索并按需读取最相关的一篇网页正文后让你回答；"
@@ -601,6 +605,247 @@ async def extract_ocr_notes(
     return notes
 
 
+def _prepare_image_for_vlm(raw_bytes: bytes) -> tuple[str, bool]:
+    """Normalize static images or stitch key frames of animated GIF/WebP into a compact JPEG data URL."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            n_frames = int(getattr(img, "n_frames", 1) or 1)
+            is_animated = bool(getattr(img, "is_animated", False)) and n_frames > 1
+            if is_animated:
+                indices = sorted({0, n_frames // 2, n_frames - 1})
+                frames: list[Any] = []
+                for frame_idx in indices[:3]:
+                    img.seek(frame_idx)
+                    frame = img.convert("RGB")
+                    frame.thumbnail((320, 320))
+                    frames.append(frame)
+                total_w = sum(f.width for f in frames)
+                max_h = max(f.height for f in frames)
+                canvas = Image.new("RGB", (total_w, max_h), (255, 255, 255))
+                x_off = 0
+                for frame in frames:
+                    canvas.paste(frame, (x_off, (max_h - frame.height) // 2))
+                    x_off += frame.width
+                out = io.BytesIO()
+                canvas.save(out, format="JPEG", quality=82)
+                b64 = base64.b64encode(out.getvalue()).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}", True
+
+            rgb = img.convert("RGB")
+            rgb.thumbnail((1024, 1024))
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=85)
+            b64 = base64.b64encode(out.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{b64}", False
+    except Exception:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}", False
+
+
+async def describe_image_with_vlm(
+    raw_bytes: bytes,
+    *,
+    api_base: str,
+    api_key: str,
+    model: str,
+    proxy: str | None = None,
+    timeout: float = 25.0,
+) -> str:
+    """Use an OpenAI-compatible small vision model to describe an image, sticker, or GIF key-frame strip."""
+    base = (api_base or "").strip().rstrip("/")
+    mdl = (model or "").strip()
+    if not base or not mdl or not raw_bytes:
+        return ""
+    data_url, is_animated = await asyncio.to_thread(_prepare_image_for_vlm, raw_bytes)
+    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if (api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    instruction = (
+        "这是一张聊天动图（GIF）按时间顺序抽取的关键帧拼图。请用简短中文（100字以内）概括画面主角、动作变化、表达的情绪或梗，以及图上可见文字。"
+        if is_animated
+        else "请用简短中文（100字以内）客观描述这张图片或表情包的主角、表情情绪/含义、核心画面以及可见文字，不要编造。"
+    )
+    payload = {
+        "model": mdl,
+        "temperature": 0.2,
+        "max_tokens": 220,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": instruction},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ],
+    }
+    client_kwargs: dict[str, Any] = {"timeout": timeout}
+    if proxy:
+        client_kwargs["proxy"] = proxy
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            desc = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if desc:
+                return f"{'[动图]' if is_animated else '[图片]'} {desc}"
+    except Exception as exc:
+        logger.warning("[dialogflow_cx] 视觉小模型看图失败，将尝试回退本地 OCR: %s", exc)
+    return ""
+
+
+async def extract_visual_notes(
+    image_refs: Sequence[str],
+    *,
+    mode: str = "ocr",
+    max_chars: int = 1500,
+    api_base: str = "",
+    api_key: str = "",
+    model: str = "",
+    proxy: str | None = None,
+) -> list[str]:
+    """Extract text/visual descriptions from incoming images according to configured vision_mode."""
+    if not image_refs or mode == "off":
+        return []
+    if mode != "vlm" or not (api_base.strip() and model.strip()):
+        return await extract_ocr_notes(image_refs, max_chars=max_chars)
+
+    notes: list[str] = []
+    for idx, ref in enumerate(image_refs, start=1):
+        try:
+            raw_bytes = await _load_image_bytes(ref)
+            if not raw_bytes:
+                notes.append(f"[图片{idx}：无法读取图片内容]")
+                continue
+            desc = await describe_image_with_vlm(
+                raw_bytes,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                proxy=proxy,
+            )
+            if desc:
+                notes.append(f"[图片{idx} 视觉理解：{desc}]")
+                continue
+            ocr_text = await asyncio.to_thread(_run_ocr_on_bytes, raw_bytes, max_chars)
+            if ocr_text:
+                notes.append(f"[图片{idx} 文字内容（OCR识别）：{ocr_text}]")
+            else:
+                notes.append(f"[图片{idx}：暂无法识别图片画面或文字]")
+        except Exception as exc:
+            logger.warning("[dialogflow_cx] 图片视觉解析失败: %s", exc)
+            notes.append(f"[图片{idx}：图片识别失败]")
+    return notes
+
+
+def _active_bridge_tools(func_tool: ToolSet | None, allowlist_raw: str = "") -> list[Any]:
+    """Collect active AstrBot FunctionTools eligible for text-based tool-call bridging."""
+    if func_tool is None or not getattr(func_tool, "tools", None):
+        return []
+    allowset = {
+        name.strip()
+        for name in re.split(r"[,，\s]+", (allowlist_raw or "").strip())
+        if name.strip()
+    }
+    active: list[Any] = []
+    for tool in func_tool.tools:
+        if not getattr(tool, "active", True):
+            continue
+        name = str(getattr(tool, "name", "") or "").strip()
+        if not name:
+            continue
+        if allowset and name not in allowset:
+            continue
+        active.append(tool)
+    return active
+
+
+def _format_tool_bridge_instruction(tools: Sequence[Any], max_chars: int = 1200) -> str:
+    """Build a compact prompt header exposing AstrBot plugin tools to Dialogflow CX."""
+    if not tools:
+        return ""
+    lines = [
+        "【可用插件工具】当且仅当确实需要执行动作（如发送表情包、查询插件信息）时，"
+        '输出 `[TOOL_CALL: {"name":"工具名","args":{"参数":"值"}}]`（单行合法 JSON，参数须匹配下表）；'
+        "普通纯文字闲聊不要输出该标签："
+    ]
+    used = len(lines[0])
+    for tool in tools:
+        name = str(getattr(tool, "name", "") or "").strip()
+        desc = re.sub(r"\s+", " ", str(getattr(tool, "description", "") or "")).strip()[:64]
+        params = getattr(tool, "parameters", None) or {}
+        props = params.get("properties") if isinstance(params, dict) else {}
+        required = set(params.get("required") or []) if isinstance(params, dict) else set()
+        arg_specs: list[str] = []
+        if isinstance(props, dict):
+            for p_name, p_meta in list(props.items())[:4]:
+                p_type = str((p_meta or {}).get("type") or "string") if isinstance(p_meta, dict) else "string"
+                mark = "*" if p_name in required else ""
+                arg_specs.append(f"{p_name}{mark}:{p_type}")
+        sig = f"- {name}({', '.join(arg_specs)}): {desc}"
+        if used + len(sig) + 1 > max_chars:
+            break
+        lines.append(sig)
+        used += len(sig) + 1
+    return "\n".join(lines)
+
+
+def _extract_tool_calls(
+    reply_text: str,
+    tools: Sequence[Any],
+) -> tuple[list[tuple[str, dict[str, Any], str]], str]:
+    """Parse validated [TOOL_CALL: {...}] directives from model text and return remaining text."""
+    if not reply_text or not tools:
+        return [], reply_text
+    valid_names = {str(getattr(t, "name", "") or "").strip() for t in tools}
+    decoder = json.JSONDecoder()
+    calls: list[tuple[str, dict[str, Any], str]] = []
+    spans: list[tuple[int, int]] = []
+
+    pos = 0
+    while True:
+        match = _TOOL_CALL_PREFIX_RE.search(reply_text, pos)
+        if not match:
+            break
+        json_start = match.end()
+        try:
+            obj, json_end = decoder.raw_decode(reply_text, json_start)
+        except json.JSONDecodeError:
+            pos = match.end()
+            continue
+        close_idx = reply_text.find("]", json_end)
+        if close_idx == -1:
+            pos = json_end
+            continue
+        spans.append((match.start(), close_idx + 1))
+        pos = close_idx + 1
+        if isinstance(obj, dict):
+            tool_name = str(obj.get("name") or "").strip()
+            tool_args = obj.get("args") if "args" in obj else obj.get("arguments", {})
+            if tool_name in valid_names and isinstance(tool_args, dict):
+                calls.append((tool_name, tool_args, f"cx_call_{uuid.uuid4().hex[:10]}"))
+
+    if not spans:
+        return [], reply_text
+
+    out_parts: list[str] = []
+    last = 0
+    for start, end in spans:
+        out_parts.append(reply_text[last:start])
+        last = end
+    out_parts.append(reply_text[last:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
+    return calls, cleaned
+
+
 def _extract_latest_context_images(contexts: Sequence[dict[str, Any]]) -> list[str]:
     """Collect image URLs from the latest user context turn when image_urls arg is empty."""
     if not contexts:
@@ -920,6 +1165,27 @@ class DialogflowCXChatProvider(Provider):
         legacy = _cfg_value(self.provider_config, "enable_auto_search", True)
         return "builtin" if legacy else "off"
 
+    def _effective_vision_mode(self) -> str:
+        mode = str(_cfg_value(self.provider_config, "vision_mode", "")).strip().lower()
+        if mode in {"off", "ocr", "vlm"}:
+            return mode
+        legacy = _cfg_value(self.provider_config, "enable_local_ocr", True)
+        return "ocr" if legacy else "off"
+
+    def _resolve_vision_llm_settings(self) -> tuple[str, str, str, str | None]:
+        reuse_aux = bool(_cfg_value(self.provider_config, "vision_reuse_aux_llm", True))
+        if reuse_aux:
+            api_base = str(_cfg_value(self.provider_config, "aux_api_base", "")).strip()
+            api_key = str(_cfg_value(self.provider_config, "aux_api_key", "")).strip()
+            model = str(_cfg_value(self.provider_config, "aux_model", "")).strip()
+            use_proxy = bool(_cfg_value(self.provider_config, "aux_use_proxy", False))
+        else:
+            api_base = str(_cfg_value(self.provider_config, "vision_api_base", "")).strip()
+            api_key = str(_cfg_value(self.provider_config, "vision_api_key", "")).strip()
+            model = str(_cfg_value(self.provider_config, "vision_model", "")).strip()
+            use_proxy = bool(_cfg_value(self.provider_config, "vision_use_proxy", False))
+        return api_base, api_key, model, (self.cx_client._active_proxy if use_proxy else None)
+
     def get_current_key(self) -> str:
         if self.cx_config.service_account_info is not None:
             return "<inline-service-account-json>"
@@ -974,22 +1240,33 @@ class DialogflowCXChatProvider(Provider):
         request_max_retries: int | None = None,
         **kwargs,
     ) -> LLMResponse:
-        del session_id, func_tool, model, tool_choice, request_max_retries, kwargs
+        del session_id, model, tool_choice, request_max_retries, kwargs
 
-        enable_local_ocr = bool(_cfg_value(self.provider_config, "enable_local_ocr", True))
+        vision_mode = self._effective_vision_mode()
         ocr_max_chars = int(_cfg_value(self.provider_config, "ocr_max_chars", 1500) or 1500)
         search_mode = self._effective_search_mode()
         search_max_results = int(_cfg_value(self.provider_config, "search_max_results", 4) or 4)
         search_backend = str(_cfg_value(self.provider_config, "search_backend", "auto") or "auto").strip()
         search_read_full_article = bool(_cfg_value(self.provider_config, "search_read_full_article", True))
         search_article_max_chars = int(_cfg_value(self.provider_config, "search_article_max_chars", 3200) or 3200)
+        enable_tool_bridge = bool(_cfg_value(self.provider_config, "enable_tool_bridge", True))
+        tool_bridge_allowlist = str(_cfg_value(self.provider_config, "tool_bridge_allowlist", "") or "")
 
         dict_contexts = self._ensure_message_to_dicts(contexts)
         image_notes: list[str] = []
-        if enable_local_ocr:
+        if vision_mode != "off":
             target_images = list(image_urls or ()) or _extract_latest_context_images(dict_contexts)
             if target_images:
-                image_notes = await extract_ocr_notes(target_images, max_chars=ocr_max_chars)
+                v_base, v_key, v_model, v_proxy = self._resolve_vision_llm_settings()
+                image_notes = await extract_visual_notes(
+                    target_images,
+                    mode=vision_mode,
+                    max_chars=ocr_max_chars,
+                    api_base=v_base,
+                    api_key=v_key,
+                    model=v_model,
+                    proxy=v_proxy,
+                )
 
         is_structured_json = _is_structured_json_task(prompt or "")
         full_prompt = serialize_astrbot_request(
@@ -1021,7 +1298,19 @@ class DialogflowCXChatProvider(Provider):
                 structured_json=True,
             )
         offer_search = (search_mode != "off") and _should_offer_auto_search(full_prompt)
-        first_prompt = f"{_AUTO_SEARCH_INSTRUCTION}\n\n{full_prompt}" if offer_search else full_prompt
+        bridge_tools = (
+            _active_bridge_tools(func_tool, tool_bridge_allowlist)
+            if enable_tool_bridge and not is_structured_json and "reply `pong` only" not in full_prompt.lower()
+            else []
+        )
+        prefix_blocks: list[str] = []
+        if offer_search:
+            prefix_blocks.append(_AUTO_SEARCH_INSTRUCTION)
+        if bridge_tools:
+            tool_header = _format_tool_bridge_instruction(bridge_tools)
+            if tool_header:
+                prefix_blocks.append(tool_header)
+        first_prompt = "\n\n".join([*prefix_blocks, full_prompt]) if prefix_blocks else full_prompt
         reply = await self.cx_client.detect_intent_text(first_prompt)
         if not reply:
             logger.warning(
@@ -1157,6 +1446,23 @@ class DialogflowCXChatProvider(Provider):
                     or "这个网页刚才打不开正文，你把关键内容截个图发我看看？"
                 )
 
+        if bridge_tools and reply:
+            parsed_calls, clean_reply = _extract_tool_calls(reply, bridge_tools)
+            if parsed_calls:
+                logger.info(
+                    "[dialogflow_cx] 工具桥接触发 AstrBot 工具调用: %s",
+                    [item[0] for item in parsed_calls],
+                )
+                return LLMResponse(
+                    role="tool",
+                    completion_text=clean_reply,
+                    result_chain=MessageChain().message(clean_reply) if clean_reply else None,
+                    tools_call_name=[item[0] for item in parsed_calls],
+                    tools_call_args=[item[1] for item in parsed_calls],
+                    tools_call_ids=[item[2] for item in parsed_calls],
+                    finish_reason="tool_calls",
+                )
+
         return LLMResponse(
             role="assistant",
             completion_text=reply,
@@ -1197,6 +1503,9 @@ class DialogflowCXChatProvider(Provider):
             role=resp.role,
             completion_text=resp.completion_text,
             result_chain=resp.result_chain,
+            tools_call_name=resp.tools_call_name,
+            tools_call_args=resp.tools_call_args,
+            tools_call_ids=resp.tools_call_ids,
             is_chunk=False,
             finish_reason=resp.finish_reason,
         )

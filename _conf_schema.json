@@ -121,11 +121,70 @@
     },
     "hint": "访问国内接口或本地 Ollama 请保持关闭；访问海外免费小模型（如 Groq）时可开启。"
   },
-  "enable_local_ocr": {
-    "description": "启用本地免费图片转文字（RapidOCR）",
+  "vision_mode": {
+    "description": "看图与动图理解模式",
+    "type": "string",
+    "default": "ocr",
+    "options": [
+      "off",
+      "ocr",
+      "vlm"
+    ],
+    "labels": [
+      "关闭看图",
+      "仅本地免费 OCR（只认图里文字，零 API）",
+      "接入免费/轻量视觉小模型看图与动图（支持本地 Ollama / OpenAI 兼容接口）"
+    ],
+    "hint": "本地 OCR 零成本可识别带字截图；选择「视觉小模型」可看懂无字表情包、照片和 GIF 动图（自动抽取关键帧），失败时自动回退本地 OCR。"
+  },
+  "vision_reuse_aux_llm": {
+    "description": "视觉模式直接复用上方辅助小模型配置",
     "type": "bool",
     "default": true,
-    "hint": "可选功能：在 AstrBot 环境安装 rapidocr-onnxruntime 后，可离线提取聊天截图/带字图片中的文字注入上下文；未安装时自动优雅降级，不影响运行。"
+    "condition": {
+      "vision_mode": "vlm"
+    },
+    "hint": "如果上面的辅助小模型本身支持视觉（如本地 Ollama 的 qwen2.5vl:3b），勾选此项即可免重复填写。"
+  },
+  "vision_api_base": {
+    "description": "独立视觉小模型 API Base URL（OpenAI 兼容）",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "vision_mode": "vlm",
+      "vision_reuse_aux_llm": false
+    },
+    "hint": "例如本地 Ollama http://127.0.0.1:11434/v1 、硅基流动或智谱开放平台。"
+  },
+  "vision_api_key": {
+    "description": "独立视觉小模型 API Key",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "vision_mode": "vlm",
+      "vision_reuse_aux_llm": false
+    },
+    "hint": "本地 Ollama 可留空。"
+  },
+  "vision_model": {
+    "description": "独立视觉小模型名称",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "vision_mode": "vlm",
+      "vision_reuse_aux_llm": false
+    },
+    "hint": "例如 qwen2.5vl:3b、gemma3:4b、GLM-4V-Flash、Qwen/Qwen2.5-VL-7B-Instruct。"
+  },
+  "vision_use_proxy": {
+    "description": "独立视觉小模型复用 Dialogflow CX 代理",
+    "type": "bool",
+    "default": false,
+    "condition": {
+      "vision_mode": "vlm",
+      "vision_reuse_aux_llm": false
+    },
+    "hint": "本地 Ollama 或国内接口保持关闭。"
   },
   "ocr_max_chars": {
     "description": "单张图片 OCR 最大提取字数",
@@ -137,7 +196,25 @@
       "step": 100
     },
     "condition": {
-      "enable_local_ocr": true
+      "vision_mode": [
+        "ocr",
+        "vlm"
+      ]
     }
+  },
+  "enable_tool_bridge": {
+    "description": "启用通用 AstrBot 插件工具桥接（Function Calling）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后将 AstrBot 生态插件注册的工具（如 meme_manager 表情包发送等）以轻量文本指令桥接给 Dialogflow CX，让其原生支持调用 AstrBot 插件工具。"
+  },
+  "tool_bridge_allowlist": {
+    "description": "可选：工具桥接白名单（逗号分隔）",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "enable_tool_bridge": true
+    },
+    "hint": "留空表示允许当前会话已启用的全部工具；若只想开放部分工具可填写工具名，例如 search_memes,send_meme 。"
   }
 }

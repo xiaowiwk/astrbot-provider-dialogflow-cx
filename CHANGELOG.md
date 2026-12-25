@@ -2,6 +2,16 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-25
+
+### 新增
+- **通用 AstrBot 工具调用桥接（`enable_tool_bridge`）**：将 AstrBot 生态插件注册的 `ToolSet`（如 `meme_manager` 表情包发送等）以轻量文本指令桥接给 Dialogflow CX，并支持可选工具白名单与流式透传。
+- **看图与动图理解模式（`vision_mode`）**：新增 `off` / `ocr` / `vlm` 下拉切换，支持复用辅助小模型或接入独立 OpenAI 兼容视觉模型（如本地 Ollama `qwen2.5vl:3b`），内置 GIF/WebP 动图关键帧抽帧拼图，失败自动回退本地 OCR。
+- **推荐开源生态文档**：在 `README.md` 新增外部生态组合指引与原仓库致谢（坚持不捆绑第三方代码）。
+
+### 修复
+- **严格 JSON 后台任务自愈**：识别插件后台的严格 JSON 结构化请求，跳过联网/工具注入并使用结构化提示词；首轮与聊天人设冲突触发 `END_SESSION` 空回复时自动剥离冲突人设重试。
+
 ## [0.3.0] - 2026-12-25
 
 ### 变更（轻量化重构）

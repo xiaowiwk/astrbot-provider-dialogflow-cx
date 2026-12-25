@@ -445,3 +445,137 @@ def test_structured_json_task_skips_search_and_strips_conflicting_persona_on_ret
     assert "爱卖萌的聊天角色" in prompts_seen[0]
     assert "爱卖萌的聊天角色" not in prompts_seen[1]
     assert "结构化数据任务" in prompts_seen[1]
+
+
+def test_tool_bridge_emits_standard_astrbot_tool_call_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+
+    import dialogflow_cx_provider
+
+    key_file = tmp_path / "gcp-cx-key.json"
+    key_file.write_text("{}", encoding="utf-8")
+    provider = dialogflow_cx_provider.DialogflowCXChatProvider(
+        provider_config={
+            "id": "cx-tool-bridge",
+            "type": dialogflow_cx_provider.CHAT_PROVIDER_TYPE,
+            "cx_key_file": str(key_file),
+            "cx_project_id": "proj-1",
+            "cx_agent_id": "agent-1",
+            "enable_tool_bridge": True,
+            "tool_bridge_allowlist": "send_meme,search_memes",
+        },
+        provider_settings={},
+    )
+
+    tools = ToolSet(
+        tools=[
+            FunctionTool(
+                name="send_meme",
+                description="向当前聊天发送一张表情包",
+                parameters={
+                    "type": "object",
+                    "properties": {"target": {"type": "string"}},
+                    "required": ["target"],
+                },
+            ),
+            FunctionTool(
+                name="blocked_tool",
+                description="不应被白名单暴露",
+                parameters={"type": "object", "properties": {}},
+            ),
+        ]
+    )
+
+    captured_prompts: list[str] = []
+
+    async def fake_detect(text: str) -> str:
+        captured_prompts.append(text)
+        return '好呀！[TOOL_CALL: {"name":"send_meme","args":{"target":"开心"}}]'
+
+    monkeypatch.setattr(provider.cx_client, "detect_intent_text", fake_detect)
+
+    async def _run() -> Any:
+        resp = await provider.text_chat(prompt="发个开心表情包", func_tool=tools)
+        await provider.terminate()
+        return resp
+
+    resp = asyncio.run(_run())
+    assert "send_meme" in captured_prompts[0]
+    assert "blocked_tool" not in captured_prompts[0]
+    assert resp.role == "tool"
+    assert resp.tools_call_name == ["send_meme"]
+    assert resp.tools_call_args == [{"target": "开心"}]
+    assert len(resp.tools_call_ids) == 1
+    assert resp.completion_text == "好呀！"
+    assert resp.finish_reason == "tool_calls"
+
+
+def test_vlm_vision_mode_handles_animated_gif_and_reuses_aux_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    import dialogflow_cx_provider
+
+    gif_path = tmp_path / "cat_wave.gif"
+    f1 = Image.new("RGB", (64, 64), (255, 0, 0))
+    f2 = Image.new("RGB", (64, 64), (0, 255, 0))
+    f3 = Image.new("RGB", (64, 64), (0, 0, 255))
+    f1.save(gif_path, save_all=True, append_images=[f2, f3], duration=100, loop=0)
+
+    data_url, is_animated = dialogflow_cx_provider._prepare_image_for_vlm(gif_path.read_bytes())
+    assert is_animated is True
+    assert data_url.startswith("data:image/jpeg;base64,")
+
+    key_file = tmp_path / "gcp-cx-key.json"
+    key_file.write_text("{}", encoding="utf-8")
+    dialogflow_cx_provider.set_plugin_config(
+        {
+            "vision_mode": "vlm",
+            "vision_reuse_aux_llm": True,
+            "aux_api_base": "http://127.0.0.1:11434/v1",
+            "aux_api_key": "",
+            "aux_model": "qwen2.5vl:3b",
+        }
+    )
+
+    provider = dialogflow_cx_provider.DialogflowCXChatProvider(
+        provider_config={
+            "id": "cx-vlm-test",
+            "type": dialogflow_cx_provider.CHAT_PROVIDER_TYPE,
+            "cx_key_file": str(key_file),
+            "cx_project_id": "proj-1",
+            "cx_agent_id": "agent-1",
+        },
+        provider_settings={},
+    )
+
+    captured: list[str] = []
+
+    async def fake_vlm(raw_bytes: bytes, **kwargs: Any) -> str:
+        assert kwargs["model"] == "qwen2.5vl:3b"
+        assert kwargs["api_base"] == "http://127.0.0.1:11434/v1"
+        return "[动图] 一只小猫开心地挥爪子打招呼"
+
+    async def fake_detect(text: str) -> str:
+        captured.append(text)
+        return "哇这只挥爪小猫好可爱！"
+
+    monkeypatch.setattr(dialogflow_cx_provider, "describe_image_with_vlm", fake_vlm)
+    monkeypatch.setattr(provider.cx_client, "detect_intent_text", fake_detect)
+
+    try:
+        async def _run() -> str:
+            resp = await provider.text_chat(prompt="你看这个动图", image_urls=[str(gif_path)])
+            await provider.terminate()
+            return resp.completion_text
+
+        reply = asyncio.run(_run())
+    finally:
+        dialogflow_cx_provider.set_plugin_config(None)
+
+    assert "挥爪小猫" in reply
+    assert "视觉理解" in captured[0]
+    assert "挥爪子打招呼" in captured[0]

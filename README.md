@@ -14,10 +14,13 @@
   - `关闭`：纯对话模式，极致轻量；
   - `插件内置免 Key 搜索`（默认）：模型在遇到不懂或实时问题时自主触发搜索，自动抓摘要并安全深读最多 **1 篇** 公开网页正文（内置广告/导航/评论区清洗与内网 SSRF 拦截）；
   - `接入免费/轻量小模型摘要`：可填入任意 OpenAI 兼容小模型（如硅基流动、Groq、DeepSeek、本地 Ollama），由辅助小模型把搜索结果和网页正文压缩成高密度事实摘要再喂给 Dialogflow CX，更干净且不易触发长文截断。
-- **可选扩展能力**：
-  - **本地免费图片转文字（OCR）**：可选安装 `rapidocr-onnxruntime`，自动提取聊天截图/带字图片中的中英文文字注入上下文（未安装自动优雅降级）；
-  - **可选语音转文字（`dialogflow_cx_stt`）**：复用同一套 GCP 密钥，默认关闭以防意外触发音频计费。
-- **无状态会话与热重载安全**：每次 `detectIntent` 使用独立 `session_id` 防止跨群串上下文；内置长提示词触发 `END_SESSION` 空回复时的精简重试保护；支持 AstrBot 面板热重载无冲突。
+- **可选看图与动图理解（插件设置页下拉切换）**：
+  - `关闭` / `仅本地免费 OCR`（安装 `rapidocr-onnxruntime` 零 API 识图文字）；
+  - `视觉小模型看图与动图`：可复用上方小模型或单独接入本地 Ollama / 免费 OpenAI 兼容视觉模型（如 `qwen2.5vl:3b`、`GLM-4V-Flash`），自动抽取 GIF/WebP 动图关键帧，看懂无字表情包与照片，异常时自动回退本地 OCR。
+- **通用 AstrBot 工具调用桥接（Function Calling）**：
+  - 可选开启 `enable_tool_bridge`（支持可选工具白名单），将 AstrBot 生态插件注册的 `ToolSet`（如表情包 `meme_manager` 的 `send_meme` 等）以极轻量文本指令桥接给 Dialogflow CX，原生兼容 AstrBot 全生态工具调用。
+- **可选语音转文字（`dialogflow_cx_stt`）**：复用同一套 GCP 密钥，默认关闭以防意外触发音频计费。
+- **无状态会话与自愈保护**：每次 `detectIntent` 使用独立 `session_id` 防止跨群串上下文；内置长提示词与严格 JSON 后台任务触发 `END_SESSION` 空回复时的自愈重试；支持 AstrBot 面板热重载无冲突。
 
 ---
 
@@ -96,6 +99,17 @@ uv run pytest -v tests/test_cx_client.py tests/test_setup_astrbot.py
 # 在已安装 AstrBot 的环境中运行完整 Provider 契约测试
 ASTRBOT_ROOT=<AstrBot目录> <AstrBot_Python> -m pytest -v tests/
 ```
+
+## 推荐搭配的开源生态（不打包第三方源码）
+
+本仓库保持轻量化与纯粹定位，**不捆绑第三方项目源码**。以下优秀开源项目可与本插件通过 AstrBot 生态按需自由组合，打造零额外 API 费用的全本地多模态体验（安装与使用请遵循各自原仓库的开源协议）：
+
+| 生态组件 | 作用 | 原仓库 / 官方链接 |
+| :--- | :--- | :--- |
+| **AstrBot** | 多平台聊天机器人主框架与插件生态 | https://github.com/AstrBotDevs/AstrBot |
+| **Ollama** | 本机免费运行轻量视觉/摘要小模型（如 `qwen2.5vl:3b`），为本插件提供联网摘要与无字表情包/动图理解 | https://github.com/ollama/ollama |
+| **HachiMic（哈基麦）** | 本地免费音色复刻与配音工作室（Apache-2.0），可配合 AstrBot TTS 提供专属语音 | https://github.com/Hajimi0721owo/HachiMic |
+| **AstrBot 表情包管理插件** | 配合本插件的「通用工具调用桥接」让机器人自主检索并发送表情包 | 请在 AstrBot 插件市场安装 `meme_manager` |
 
 ## License
 
