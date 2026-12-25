@@ -57,7 +57,7 @@
     "hint": "建议 3~5 条，过多会增加上下文长度。"
   },
   "search_read_full_article": {
-    "description": "允许深读最多 1 篇公开网页正文",
+    "description": "允许深读公开网页正文（最多 3 篇）",
     "type": "bool",
     "default": true,
     "condition": {
@@ -66,12 +66,30 @@
         "aux_llm"
       ]
     },
-    "hint": "开启后会自动抓取最相关的一篇公开网页正文（内置本地/内网 SSRF 安全拦截与 6 秒超时）。"
+    "hint": "开启后会自动抓取最相关的多篇公开网页正文（内置去广告清洗与本地/内网 SSRF 拦截）；搭配免费辅助小模型摘要时效果更稳更准。"
+  },
+  "search_max_articles": {
+    "description": "单次搜索最多深读网页篇数",
+    "type": "int",
+    "default": 3,
+    "slider": {
+      "min": 1,
+      "max": 3,
+      "step": 1
+    },
+    "condition": {
+      "web_search_mode": [
+        "builtin",
+        "aux_llm"
+      ],
+      "search_read_full_article": true
+    },
+    "hint": "默认最多精读 3 篇公开网页正文；纯内置模式下会自动均分字数防窗口超长，开启免费小模型摘要可保留更完整信息。"
   },
   "search_article_max_chars": {
     "description": "单篇网页正文最大读取字数",
     "type": "int",
-    "default": 3200,
+    "default": 2400,
     "slider": {
       "min": 800,
       "max": 6000,
@@ -83,7 +101,7 @@
         "aux_llm"
       ]
     },
-    "hint": "防止超长网页撑爆 Dialogflow CX 提示词窗口。"
+    "hint": "防止超长网页撑爆提示词窗口；多篇精读时在纯内置模式下会自动按总预算均衡裁剪。"
   },
   "aux_api_base": {
     "description": "辅助小模型 API Base URL（OpenAI 兼容）",

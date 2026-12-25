@@ -287,18 +287,30 @@ def test_chat_provider_aux_llm_search_distillation_and_builtin_mode(
                 "href": "https://astrbot.app/docs/intro",
             },
             {
-                "title": "第二篇文章",
-                "body": "不应被重复抓取",
+                "title": "AstrBot 插件生态",
+                "body": "支持语音、表情包、多平台适配器",
                 "href": "https://example.com/second",
+            },
+            {
+                "title": "AstrBot 部署教程",
+                "body": "一键启动 WebUI 面板",
+                "href": "https://example.com/third",
+            },
+            {
+                "title": "第四篇备用",
+                "body": "超出 3 篇上限不应被写入摘要",
+                "href": "https://example.com/fourth",
             },
         ]
 
     async def fake_fetch_article(url: str, **kwargs: Any) -> str:
         fetched_urls.append(url)
-        return "AstrBot 是一个支持 QQ、微信、Telegram 等多平台的开源 LLM 机器人框架。"
+        return f"正文内容来自 {url}：AstrBot 是一个支持 QQ、微信、Telegram 等多平台的开源 LLM 机器人框架。"
 
     async def fake_aux_summary(**kwargs: Any) -> str:
         assert kwargs["model"] == "free-small-model"
+        assert "正文精读 3" in kwargs["raw_material"]
+        assert "第四篇备用" not in kwargs["raw_material"] or "example.com/fourth" not in kwargs["raw_material"]
         return "精炼摘要：AstrBot 是开源多平台聊天机器人框架，支持插件生态。"
 
     monkeypatch.setattr(provider.cx_client, "detect_intent_text", fake_detect)
@@ -319,7 +331,9 @@ def test_chat_provider_aux_llm_search_distillation_and_builtin_mode(
     assert "聊天机器人框架" in reply
     assert "[SEARCH:" not in reply
     assert len(prompts_seen) == 2
-    assert fetched_urls == ["https://astrbot.app/docs/intro"]
+    assert "https://astrbot.app/docs/intro" in fetched_urls
+    assert "https://example.com/second" in fetched_urls
+    assert "https://example.com/third" in fetched_urls
     assert "辅助模型整理的联网摘要" in prompts_seen[1]
     assert "精炼摘要：AstrBot" in prompts_seen[1]
 

@@ -122,7 +122,7 @@ _READ_TAG_RE = re.compile(r"\[READ:\s*(https?://[^\s\]]+)\]", re.IGNORECASE)
 _TOOL_CALL_PREFIX_RE = re.compile(r"\[TOOL_CALL:\s*", re.IGNORECASE)
 _AUTO_SEARCH_INSTRUCTION = (
     "【自主联网搜索与读全篇能力】当你遇到不懂的新词/热梗、不确定的事实，或用户问到实时信息（天气/新闻/价格/最新版本）时，"
-    "不要瞎编，请只输出一行 `[SEARCH: 简短精准的搜索关键词]`，系统会自动搜索并按需读取最相关的一篇网页正文后让你回答；"
+    "不要瞎编，请只输出一行 `[SEARCH: 简短精准的搜索关键词]`，系统会自动搜索并按需深读最多 3 篇相关网页正文后让你回答；"
     "如果用户发了公开网页链接且你需要细读正文，也可只输出一行 `[READ: 完整链接]`。"
     "如果是日常闲聊或你已经确定答案的问题，直接自然口语回复，不要输出 [SEARCH: ...] 或 [READ: ...] 标签。"
 )
@@ -374,7 +374,7 @@ async def summarize_with_aux_llm(
             },
             {
                 "role": "user",
-                "content": f"主题/问题：{query_or_topic}\n\n原始网页资料：\n{raw_material[:6000]}",
+                "content": f"主题/问题：{query_or_topic}\n\n原始网页资料：\n{raw_material[:9000]}",
             },
         ],
     }
@@ -496,17 +496,24 @@ def _format_search_results(
     *,
     article_title: str = "",
     article_text: str = "",
+    articles: Sequence[tuple[str, str]] = (),
 ) -> str:
-    if not items and not article_text:
+    merged_articles: list[tuple[str, str]] = [
+        (t, txt) for t, txt in articles if txt and txt.strip()
+    ]
+    if article_text and article_text.strip() and not merged_articles:
+        merged_articles.append((article_title, article_text.strip()))
+    if not items and not merged_articles:
         return f"【联网搜索结果（关键词：{query}）】\n未查到有效网页摘要，请如实说明不太确定或凭常识简短回答。"
     lines = [f"【联网搜索结果（关键词：{query}）】"]
     for idx, item in enumerate(items, start=1):
         title = item.get("title", "")
         body = item.get("body", "")
         lines.append(f"{idx}. {title} — {body}".strip(" —"))
-    if article_text:
-        header = f"【正文全篇摘录（{article_title}）】" if article_title else "【正文全篇摘录】"
-        lines.append(f"\n{header}\n{article_text}")
+    for idx, (a_title, a_text) in enumerate(merged_articles, start=1):
+        label = f"正文精读 {idx}" if len(merged_articles) > 1 else "正文全篇摘录"
+        header = f"【{label}（{a_title}）】" if a_title else f"【{label}】"
+        lines.append(f"\n{header}\n{a_text}")
     return "\n".join(lines)
 
 
@@ -1248,7 +1255,8 @@ class DialogflowCXChatProvider(Provider):
         search_max_results = int(_cfg_value(self.provider_config, "search_max_results", 4) or 4)
         search_backend = str(_cfg_value(self.provider_config, "search_backend", "auto") or "auto").strip()
         search_read_full_article = bool(_cfg_value(self.provider_config, "search_read_full_article", True))
-        search_article_max_chars = int(_cfg_value(self.provider_config, "search_article_max_chars", 3200) or 3200)
+        search_max_articles = max(1, min(int(_cfg_value(self.provider_config, "search_max_articles", 3) or 3), 3))
+        search_article_max_chars = int(_cfg_value(self.provider_config, "search_article_max_chars", 2400) or 2400)
         enable_tool_bridge = bool(_cfg_value(self.provider_config, "enable_tool_bridge", True))
         tool_bridge_allowlist = str(_cfg_value(self.provider_config, "tool_bridge_allowlist", "") or "")
 
@@ -1359,44 +1367,52 @@ class DialogflowCXChatProvider(Provider):
                     backend=search_backend,
                     proxy=self.cx_client._active_proxy,
                 )
-                article_title = ""
-                article_text = ""
+                articles: list[tuple[str, str]] = []
                 if search_read_full_article and items:
-                    for candidate in items[:2]:
-                        href = candidate.get("href") or ""
-                        if not href:
-                            continue
-                        fetched = await fetch_article_text(
-                            href,
-                            max_chars=search_article_max_chars,
-                            proxy=self.cx_client._active_proxy,
-                        )
-                        if fetched:
-                            article_title = candidate.get("title") or href
-                            article_text = fetched
-                            break
+                    candidates = [c for c in items if (c.get("href") or "").strip()][
+                        : max(search_max_articles + 1, 4)
+                    ]
+                    fetched_texts = await asyncio.gather(
+                        *(
+                            fetch_article_text(
+                                str(c.get("href") or ""),
+                                max_chars=search_article_max_chars,
+                                proxy=self.cx_client._active_proxy,
+                            )
+                            for c in candidates
+                        ),
+                        return_exceptions=True,
+                    )
+                    for candidate, fetched in zip(candidates, fetched_texts):
+                        if isinstance(fetched, str) and fetched.strip():
+                            articles.append((candidate.get("title") or candidate.get("href") or "", fetched.strip()))
+                            if len(articles) >= search_max_articles:
+                                break
                 raw_block = _format_search_results(
                     query,
                     items,
-                    article_title=article_title,
-                    article_text=article_text,
+                    articles=articles,
                 )
                 distilled = await self._maybe_distill_with_aux_llm(query, raw_block)
-                final_block = (
-                    f"【辅助模型整理的联网摘要（关键词：{query}）】\n{distilled}"
-                    if distilled
-                    else raw_block
-                )
+                if distilled:
+                    final_block = f"【辅助模型整理的联网摘要（关键词：{query}）】\n{distilled}"
+                else:
+                    # Without an auxiliary summarizer, cap per-article length so up to 3 articles fit cleanly.
+                    if len(articles) > 1:
+                        per_cap = max(850, 3600 // len(articles))
+                        trimmed_articles = [(t, txt[:per_cap]) for t, txt in articles]
+                        final_block = _format_search_results(query, items, articles=trimmed_articles)
+                    else:
+                        final_block = raw_block
                 followup_prompt = (
                     f"{full_prompt}\n\n{final_block}\n\n"
                     "请根据以上刚查到的真实资料，严格按角色人设用自然口语直接回答用户（本轮严禁再输出 [SEARCH: ...] 或 [READ: ...] 标签，不要结束会话）："
                 )
                 second_reply = await self.cx_client.detect_intent_text(followup_prompt)
                 cleaned_second = _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", second_reply or "")).strip()
-                if not cleaned_second and article_text:
-                    compact_block = _format_search_results(
-                        query, items[:3], article_title=article_title, article_text=article_text[:1200]
-                    )
+                if not cleaned_second and articles:
+                    compact_articles = [(t, txt[:600]) for t, txt in articles[:2]]
+                    compact_block = _format_search_results(query, items[:3], articles=compact_articles)
                     compact_followup = (
                         f"用户问：{prompt or '请回答最新消息'}\n\n{compact_block}\n\n"
                         "请用自然简短口语直接回答用户（不要输出任何方括号标签，不要结束会话）："
