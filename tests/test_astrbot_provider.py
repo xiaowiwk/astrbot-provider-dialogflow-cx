@@ -398,3 +398,50 @@ def test_read_empty_guard_retries_and_never_returns_empty(
     reply = asyncio.run(_run())
     assert reply == "网页暂时打不开，你可以发截图给我看看。"
     assert calls == 3
+
+
+def test_structured_json_task_skips_search_and_strips_conflicting_persona_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dialogflow_cx_provider
+
+    key_file = tmp_path / "gcp-cx-key.json"
+    key_file.write_text("{}", encoding="utf-8")
+    provider = dialogflow_cx_provider.DialogflowCXChatProvider(
+        provider_config={
+            "id": "cx-json-retry",
+            "type": dialogflow_cx_provider.CHAT_PROVIDER_TYPE,
+            "cx_key_file": str(key_file),
+            "cx_project_id": "proj-1",
+            "cx_agent_id": "agent-1",
+            "web_search_mode": "builtin",
+        },
+        provider_settings={},
+    )
+
+    prompts_seen: list[str] = []
+
+    async def fake_detect(text: str) -> str:
+        prompts_seen.append(text)
+        if len(prompts_seen) == 1:
+            return ""
+        return '{"score": 8.0, "review": "不错"}'
+
+    monkeypatch.setattr(provider.cx_client, "detect_intent_text", fake_detect)
+
+    async def _run() -> str:
+        resp = await provider.text_chat(
+            prompt="看完视频了。只输出一个完整JSON对象，不要解释。",
+            system_prompt="你是一个爱卖萌的聊天角色，说话要口语化。",
+        )
+        await provider.terminate()
+        return resp.completion_text
+
+    reply = asyncio.run(_run())
+    assert reply == '{"score": 8.0, "review": "不错"}'
+    assert len(prompts_seen) == 2
+    assert "[SEARCH:" not in prompts_seen[0]
+    assert "结构化数据任务" in prompts_seen[0]
+    assert "爱卖萌的聊天角色" in prompts_seen[0]
+    assert "爱卖萌的聊天角色" not in prompts_seen[1]
+    assert "结构化数据任务" in prompts_seen[1]

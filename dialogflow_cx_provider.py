@@ -392,10 +392,33 @@ async def summarize_with_aux_llm(
     return ""
 
 
+def _is_structured_json_task(prompt_text: str) -> bool:
+    """Detect background plugin tasks that strictly require machine-readable JSON output."""
+    low = (prompt_text or "").lower()
+    if "json" not in low:
+        return False
+    markers = (
+        "只输出",
+        "仅输出",
+        "输出一个完整json",
+        "输出完整json",
+        "严格",
+        "不要markdown",
+        "不要解释",
+        "合法json",
+        "合法的json",
+        "strict",
+        "json object",
+        "valid json",
+        "format",
+    )
+    return any(marker in low for marker in markers)
+
+
 def _should_offer_auto_search(prompt_text: str) -> bool:
     """Skip injecting search instructions for health checks or strict-JSON plugin tasks."""
     low = (prompt_text or "").lower()
-    if "reply `pong` only" in low or ("json" in low and ("只输出" in low or "strict" in low or "format" in low)):
+    if "reply `pong` only" in low or _is_structured_json_task(low):
         return False
     return True
 
@@ -743,6 +766,7 @@ def serialize_astrbot_request(
     image_notes: Sequence[str] | None = None,
     max_system_chars: int = 2600,
     max_history_chars: int = 3500,
+    structured_json: bool = False,
 ) -> str:
     """Serialize AstrBot chat inputs into a single Dialogflow CX Playbook prompt."""
     system_parts: list[str] = []
@@ -813,13 +837,18 @@ def serialize_astrbot_request(
         latest_user = history_lines.pop()[3:].strip()
         current_input = f"{latest_user}\n{current_input}".strip()
 
+    reply_hint = (
+        "重要：当前为结构化数据任务，请严格按上述格式只输出合法 JSON，不要附带任何解释或多余文字，严禁结束会话。"
+        if structured_json
+        else "请结合【最近对话上下文】自然延续上一句的话题直接回复（不要忘记刚说过的话，不要结束会话，不要输出多余前缀）："
+    )
     return format_chat_prompt(
         system_prompt="\n\n".join(system_parts),
         history_lines=history_lines[-16:],
         current_input=current_input or "请继续回复。",
         max_system_chars=max_system_chars,
         max_history_chars=max_history_chars,
-        reply_hint="请结合【最近对话上下文】自然延续上一句的话题直接回复（不要忘记刚说过的话，不要结束会话，不要输出多余前缀）：",
+        reply_hint=reply_hint,
     )
 
 
@@ -962,6 +991,7 @@ class DialogflowCXChatProvider(Provider):
             if target_images:
                 image_notes = await extract_ocr_notes(target_images, max_chars=ocr_max_chars)
 
+        is_structured_json = _is_structured_json_task(prompt or "")
         full_prompt = serialize_astrbot_request(
             prompt=prompt,
             contexts=dict_contexts,
@@ -973,7 +1003,23 @@ class DialogflowCXChatProvider(Provider):
             image_notes=image_notes,
             max_system_chars=self.max_system_chars,
             max_history_chars=self.max_history_chars,
+            structured_json=is_structured_json,
         )
+        if not is_structured_json and _is_structured_json_task(full_prompt):
+            is_structured_json = True
+            full_prompt = serialize_astrbot_request(
+                prompt=prompt,
+                contexts=dict_contexts,
+                system_prompt=system_prompt,
+                extra_user_content_parts=extra_user_content_parts,
+                tool_calls_result=tool_calls_result,
+                image_urls=image_urls,
+                audio_urls=audio_urls,
+                image_notes=image_notes,
+                max_system_chars=self.max_system_chars,
+                max_history_chars=self.max_history_chars,
+                structured_json=True,
+            )
         offer_search = (search_mode != "off") and _should_offer_auto_search(full_prompt)
         first_prompt = f"{_AUTO_SEARCH_INSTRUCTION}\n\n{full_prompt}" if offer_search else full_prompt
         reply = await self.cx_client.detect_intent_text(first_prompt)
@@ -989,11 +1035,17 @@ class DialogflowCXChatProvider(Provider):
                 m for m in dict_contexts
                 if not (isinstance(m, dict) and str(m.get("role") or "").lower() == "system")
             ]
-            compact_contexts = [*sys_msgs[:1], *non_sys[-8:]] if dict_contexts else None
+            if is_structured_json:
+                # Chat personas often conflict with strict-JSON plugin tasks and trigger END_SESSION.
+                compact_contexts = non_sys[-6:] if dict_contexts else None
+                retry_system_prompt = None
+            else:
+                compact_contexts = [*sys_msgs[:1], *non_sys[-8:]] if dict_contexts else None
+                retry_system_prompt = system_prompt
             compact_prompt = serialize_astrbot_request(
                 prompt=prompt,
                 contexts=compact_contexts,
-                system_prompt=system_prompt,
+                system_prompt=retry_system_prompt,
                 extra_user_content_parts=extra_user_content_parts,
                 tool_calls_result=tool_calls_result,
                 image_urls=image_urls,
@@ -1001,6 +1053,7 @@ class DialogflowCXChatProvider(Provider):
                 image_notes=image_notes,
                 max_system_chars=min(self.max_system_chars, 1600),
                 max_history_chars=min(self.max_history_chars, 2000),
+                structured_json=is_structured_json,
             )
             reply = await self.cx_client.detect_intent_text(compact_prompt)
 
