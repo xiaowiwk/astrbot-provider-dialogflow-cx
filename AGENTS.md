@@ -9,7 +9,7 @@
 ## 文件地图
 - `cx_client.py`：核心无状态 Dialogflow CX v3 REST 客户端（支持文件路径与内联 JSON 凭据、独立 Session 代理隔离、防 `SSLEOFError` 重建与 3 次退避重试、Windows 系统代理回退、`detect_intent_text`、`detect_intent_audio`）。
 - `dialogflow_cx_provider.py`：AstrBot 原生适配器（`DialogflowCXChatProvider` + 可选 `DialogflowCXSTTProvider`），含热重载幂等注册、去广告 HTML 正文提取与 SSRF 校验、可选辅助小模型摘要（`aux_llm`）、可选本地 OCR、`END_SESSION` 空回复精简重试。
-- `_conf_schema.json`：AstrBot 插件设置页配置结构（联网模式下拉框、辅助小模型配置、OCR 与可选口癖标点清洗）。
+- `_conf_schema.json`：AstrBot 插件设置页配置结构（联网模式下拉框、辅助小模型配置与本地 OCR）。
 - `main.py` / `metadata.yaml` / `requirements.txt`：无指令极简插件入口、元数据与最小依赖清单。
 - `scripts/setup_astrbot.py`：幂等、自动备份的 AstrBot 挂接、配置与 `--doctor` 体检脚本。
 - `tests/`：单元测试（`test_cx_client.py`、`test_astrbot_provider.py`、`test_setup_astrbot.py`）。

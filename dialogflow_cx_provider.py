@@ -463,15 +463,6 @@ async def run_web_search(
         return []
 
 
-def _clean_suffix_punctuation(text: str, suffix: str) -> str:
-    """Remove punctuation/spaces right before a configured speech suffix."""
-    clean_suffix = (suffix or "").strip()
-    if not text or not clean_suffix:
-        return text
-    escaped = re.escape(clean_suffix)
-    return re.sub(rf"[，,。\.！!？\?、\s]+(?={escaped})", "", text)
-
-
 def _format_search_results(
     query: str,
     items: Sequence[dict[str, str]],
@@ -963,7 +954,6 @@ class DialogflowCXChatProvider(Provider):
         search_backend = str(_cfg_value(self.provider_config, "search_backend", "auto") or "auto").strip()
         search_read_full_article = bool(_cfg_value(self.provider_config, "search_read_full_article", True))
         search_article_max_chars = int(_cfg_value(self.provider_config, "search_article_max_chars", 3200) or 3200)
-        strip_suffix = str(_cfg_value(self.provider_config, "strip_punct_before_suffix", "") or "").strip()
 
         dict_contexts = self._ensure_message_to_dicts(contexts)
         image_notes: list[str] = []
@@ -1113,9 +1103,6 @@ class DialogflowCXChatProvider(Provider):
                     or _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", reply)).strip()
                     or "这个网页刚才打不开正文，你把关键内容截个图发我看看？"
                 )
-
-        if strip_suffix and reply:
-            reply = _clean_suffix_punctuation(reply, strip_suffix)
 
         return LLMResponse(
             role="assistant",

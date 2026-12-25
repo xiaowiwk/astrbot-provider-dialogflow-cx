@@ -139,11 +139,5 @@
     "condition": {
       "enable_local_ocr": true
     }
-  },
-  "strip_punct_before_suffix": {
-    "description": "可选：清理指定句尾口癖前的标点",
-    "type": "string",
-    "default": "",
-    "hint": "默认留空不做任何文本改写；若人设要求特定句尾词前不加逗号/句号，可在此填写该词。"
   }
 }

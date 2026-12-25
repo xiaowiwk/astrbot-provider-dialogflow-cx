@@ -354,15 +354,10 @@ def test_public_url_guard_and_ad_filtering_html_extractor() -> None:
     assert "版权声明" not in cleaned
 
 
-def test_suffix_punctuation_cleaner_and_read_empty_guard(
+def test_read_empty_guard_retries_and_never_returns_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import dialogflow_cx_provider
-
-    assert (
-        dialogflow_cx_provider._clean_suffix_punctuation("好呀，喵~ 没问题。 喵！", "喵")
-        == "好呀喵~ 没问题喵！"
-    )
 
     key_file = tmp_path / "gcp-cx-key.json"
     key_file.write_text("{}", encoding="utf-8")
@@ -374,7 +369,6 @@ def test_suffix_punctuation_cleaner_and_read_empty_guard(
             "cx_project_id": "proj-1",
             "cx_agent_id": "agent-1",
             "web_search_mode": "builtin",
-            "strip_punct_before_suffix": "喵",
         },
         provider_settings={},
     )
@@ -388,7 +382,7 @@ def test_suffix_punctuation_cleaner_and_read_empty_guard(
             return "[READ: https://example.com/news]"
         if calls == 2:
             return "[READ: https://example.com/news]"
-        return "网页没打开，喵~"
+        return "网页暂时打不开，你可以发截图给我看看。"
 
     async def fake_fetch(url: str, **kwargs: Any) -> str:
         return ""
@@ -402,5 +396,5 @@ def test_suffix_punctuation_cleaner_and_read_empty_guard(
         return resp.completion_text
 
     reply = asyncio.run(_run())
-    assert reply == "网页没打开喵~"
+    assert reply == "网页暂时打不开，你可以发截图给我看看。"
     assert calls == 3
