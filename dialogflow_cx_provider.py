@@ -1,0 +1,1201 @@
+"""AstrBot native Provider adapters for Google Cloud Conversational Agents (Dialogflow CX).
+
+Registers:
+- ``dialogflow_cx_chat_completion``: Lightweight chat provider bridging Dialogflow CX Playbooks,
+  with optional web search (built-in keyless search or user-supplied free/lightweight auxiliary LLM
+  summarization) and optional local offline OCR.
+- ``dialogflow_cx_stt``: Optional speech-to-text provider backed by Dialogflow CX AudioInput
+  (disabled by default so users explicitly opt in).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import ipaddress
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import wave
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+import httpx
+
+from astrbot.api import logger
+from astrbot.api.provider import Provider
+from astrbot.core.agent.message import ContentPart, Message
+from astrbot.core.agent.tool import ToolSet
+from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.provider.entities import LLMResponse, ProviderType, ToolCallsResult
+from astrbot.core.provider.provider import STTProvider
+from astrbot.core.provider.register import (
+    provider_cls_map,
+    register_provider_adapter,
+)
+from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.core.utils.media_utils import (
+    MediaResolver,
+    resolve_image_ref_to_base64_data,
+)
+
+try:
+    from .cx_client import (
+        CXConfig,
+        DialogflowCXClient,
+        format_chat_prompt,
+        load_env_file,
+        parse_inline_service_account_json,
+        resolve_key_path,
+    )
+except ImportError:  # pragma: no cover - fallback when imported as top-level module
+    from cx_client import (  # type: ignore[no-redef]
+        CXConfig,
+        DialogflowCXClient,
+        format_chat_prompt,
+        load_env_file,
+        parse_inline_service_account_json,
+        resolve_key_path,
+    )
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+
+CHAT_PROVIDER_TYPE = "dialogflow_cx_chat_completion"
+STT_PROVIDER_TYPE = "dialogflow_cx_stt"
+
+# Keep the Provider form clean: only GCP credentials, connection, and context limits.
+CHAT_DEFAULT_CONFIG_TMPL: dict[str, Any] = {
+    "id": "dialogflow_cx",
+    "provider": "dialogflow_cx",
+    "type": CHAT_PROVIDER_TYPE,
+    "provider_type": "chat_completion",
+    "enable": False,
+    "key": [],
+    "model": "dialogflow-cx-playbook",
+    "cx_key_file": "gcp-cx-key.json",
+    "cx_project_id": "",
+    "cx_location": "global",
+    "cx_agent_id": "",
+    "cx_language_code": "zh-cn",
+    "proxy": "",
+    "timeout": 45,
+    "max_system_chars": 2600,
+    "max_history_chars": 3500,
+    "modalities": ["text", "image"],
+}
+
+STT_DEFAULT_CONFIG_TMPL: dict[str, Any] = {
+    "id": "dialogflow_cx_stt",
+    "provider": "dialogflow_cx",
+    "type": STT_PROVIDER_TYPE,
+    "provider_type": "speech_to_text",
+    "enable": False,
+    "cx_key_file": "gcp-cx-key.json",
+    "cx_project_id": "",
+    "cx_location": "global",
+    "cx_agent_id": "",
+    "cx_language_code": "zh-cn",
+    "proxy": "",
+    "timeout": 45,
+    "ffmpeg_path": "",
+}
+
+# Shared reference to AstrBot plugin settings (_conf_schema.json) bound by main.py.
+_PLUGIN_CONFIG: Mapping[str, Any] | None = None
+
+_OCR_LOCK = threading.Lock()
+_OCR_ENGINE: Any = None
+_OCR_UNAVAILABLE = False
+
+_SEARCH_TAG_RE = re.compile(r"\[SEARCH:\s*([^\]]+)\]", re.IGNORECASE)
+_READ_TAG_RE = re.compile(r"\[READ:\s*(https?://[^\s\]]+)\]", re.IGNORECASE)
+_AUTO_SEARCH_INSTRUCTION = (
+    "【自主联网搜索与读全篇能力】当你遇到不懂的新词/热梗、不确定的事实，或用户问到实时信息（天气/新闻/价格/最新版本）时，"
+    "不要瞎编，请只输出一行 `[SEARCH: 简短精准的搜索关键词]`，系统会自动搜索并按需读取最相关的一篇网页正文后让你回答；"
+    "如果用户发了公开网页链接且你需要细读正文，也可只输出一行 `[READ: 完整链接]`。"
+    "如果是日常闲聊或你已经确定答案的问题，直接自然口语回复，不要输出 [SEARCH: ...] 或 [READ: ...] 标签。"
+)
+
+_SKIP_ARTICLE_DOMAINS = (
+    "bilibili.com",
+    "b23.tv",
+    "douyin.com",
+    "v.douyin.com",
+)
+_SKIP_BINARY_EXTS = (
+    ".pdf", ".zip", ".rar", ".7z", ".exe", ".dmg", ".apk",
+    ".mp4", ".mkv", ".mov", ".mp3", ".wav", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+)
+
+
+def set_plugin_config(config: Mapping[str, Any] | None) -> None:
+    """Bind AstrBot plugin config so UI dropdown changes apply dynamically."""
+    global _PLUGIN_CONFIG
+    _PLUGIN_CONFIG = config
+
+
+def _cfg_value(
+    provider_config: Mapping[str, Any],
+    key: str,
+    default: Any,
+) -> Any:
+    """Read feature setting from plugin config first, falling back to provider_config."""
+    if _PLUGIN_CONFIG is not None and key in _PLUGIN_CONFIG:
+        return _PLUGIN_CONFIG[key]
+    if key in provider_config:
+        return provider_config[key]
+    return default
+
+
+class _ArticleHTMLParser(HTMLParser):
+    """Lightweight stdlib HTML-to-text extractor filtering boilerplate and ad containers."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer", "aside", "iframe", "template", "form"}
+    _BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "article", "section", "br", "tr", "blockquote"}
+    _NOISE_ATTR_RE = re.compile(
+        r"(?:^|[\s_-])(ad|ads|advert|advertisement|sponsor|sponsored|promo|banner|sidebar|"
+        r"comment|comments|recommend|related|share|social|copyright|cookie|modal|popup|login)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[bool] = []
+        self._main_depth = 0
+        self._all_chunks: list[str] = []
+        self._main_chunks: list[str] = []
+
+    def _is_noise_element(self, attrs: list[tuple[str, str | None]]) -> bool:
+        for k, v in attrs:
+            if k.lower() in {"class", "id", "role"} and v:
+                if v.lower() in {"banner", "navigation", "complementary", "contentinfo"}:
+                    return True
+                if self._NOISE_ATTR_RE.search(v):
+                    return True
+        return False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        already_skipping = any(self._skip_stack)
+        skip_here = already_skipping or low in self._SKIP_TAGS or self._is_noise_element(attrs)
+        self._skip_stack.append(skip_here)
+        if not skip_here:
+            if low in {"article", "main"}:
+                self._main_depth += 1
+            if low in self._BLOCK_TAGS:
+                self._all_chunks.append("\n")
+                if self._main_depth > 0:
+                    self._main_chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        was_skipping = self._skip_stack.pop() if self._skip_stack else False
+        if not was_skipping:
+            if low in self._BLOCK_TAGS:
+                self._all_chunks.append("\n")
+                if self._main_depth > 0:
+                    self._main_chunks.append("\n")
+            if low in {"article", "main"} and self._main_depth > 0:
+                self._main_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not any(self._skip_stack) and data:
+            self._all_chunks.append(data)
+            if self._main_depth > 0:
+                self._main_chunks.append(data)
+
+    @staticmethod
+    def _clean(chunks: list[str]) -> str:
+        raw = "".join(chunks)
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+    def get_text(self) -> str:
+        main_text = self._clean(self._main_chunks)
+        if len(main_text) >= 120:
+            return main_text
+        return self._clean(self._all_chunks)
+
+
+def _extract_html_text(html: str, max_chars: int = 3200) -> str:
+    parser = _ArticleHTMLParser()
+    parser.feed(html or "")
+    parser.close()
+    text = parser.get_text().strip()
+    return text[: max(400, int(max_chars))]
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_reserved
+        and not ip.is_multicast
+    )
+
+
+def _is_safe_public_url(url: str, *, resolve_dns: bool = False) -> bool:
+    """Allow only public http(s) article URLs and reject localhost/private network targets."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "0.0.0.0"} or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    if any(host == d or host.endswith("." + d) for d in _SKIP_ARTICLE_DOMAINS):
+        return False
+    path_low = (parsed.path or "").lower()
+    if any(path_low.endswith(ext) for ext in _SKIP_BINARY_EXTS):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return _is_public_ip(str(ip))
+    except ValueError:
+        pass
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            ips = {info[4][0] for info in infos if info and info[4]}
+            if not ips or not all(_is_public_ip(ip) for ip in ips):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+async def fetch_article_text(
+    url: str,
+    *,
+    max_chars: int = 3200,
+    proxy: str | None = None,
+    timeout: float = 6.0,
+) -> str:
+    """Fetch and clean one public webpage article body (bounded size & timeout)."""
+    clean_url = (url or "").strip()
+    if not _is_safe_public_url(clean_url, resolve_dns=(proxy is None)):
+        return ""
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+
+    async def _download(use_proxy: str | None) -> str:
+        kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+        if use_proxy:
+            kwargs["proxy"] = use_proxy
+        async with httpx.AsyncClient(**kwargs) as client:
+            async with client.stream("GET", clean_url, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    return ""
+                if not _is_safe_public_url(str(resp.url), resolve_dns=False):
+                    return ""
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "html" not in ctype and "text/plain" not in ctype:
+                    return ""
+                chunks: list[bytes] = []
+                total = 0
+                max_bytes = 1_500_000
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= max_bytes:
+                        break
+                raw_bytes = b"".join(chunks)
+                encoding = resp.encoding or "utf-8"
+                decoded = raw_bytes.decode(encoding, errors="replace")
+                if "text/plain" in ctype:
+                    return decoded.strip()[: max(400, int(max_chars))]
+                return _extract_html_text(decoded, max_chars=max_chars)
+
+    attempts = [proxy, None] if proxy else [None]
+    for use_proxy in attempts:
+        try:
+            text = await _download(use_proxy)
+            if len(text) >= 80:
+                return text
+        except Exception as exc:
+            logger.debug("[dialogflow_cx] 抓取全文失败 (%s): %s", clean_url, exc)
+    return ""
+
+
+async def summarize_with_aux_llm(
+    *,
+    query_or_topic: str,
+    raw_material: str,
+    api_base: str,
+    api_key: str,
+    model: str,
+    proxy: str | None = None,
+    timeout: float = 15.0,
+) -> str:
+    """Distill search snippets/article text via an optional OpenAI-compatible small LLM."""
+    base = (api_base or "").strip().rstrip("/")
+    mdl = (model or "").strip()
+    if not base or not mdl or not raw_material.strip():
+        return ""
+    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if (api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    payload = {
+        "model": mdl,
+        "temperature": 0.2,
+        "max_tokens": 500,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是一个客观精炼的资料整理助手。请根据提供的联网搜索与网页正文，"
+                    "提取与用户问题直接相关的核心事实、关键数据与结论，控制在 350 字以内，不要编造未出现的信息。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"主题/问题：{query_or_topic}\n\n原始网页资料：\n{raw_material[:6000]}",
+            },
+        ],
+    }
+    client_kwargs: dict[str, Any] = {"timeout": timeout}
+    if proxy:
+        client_kwargs["proxy"] = proxy
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            content = ((choices[0].get("message") or {}).get("content") or "").strip()
+            return content
+    except Exception as exc:
+        logger.warning("[dialogflow_cx] 辅助小模型摘要失败，回退为原始搜索摘要: %s", exc)
+    return ""
+
+
+def _should_offer_auto_search(prompt_text: str) -> bool:
+    """Skip injecting search instructions for health checks or strict-JSON plugin tasks."""
+    low = (prompt_text or "").lower()
+    if "reply `pong` only" in low or ("json" in low and ("只输出" in low or "strict" in low or "format" in low)):
+        return False
+    return True
+
+
+def _sync_ddgs_search(
+    query: str,
+    *,
+    max_results: int = 4,
+    backend: str = "auto",
+    proxy: str | None = None,
+) -> list[dict[str, str]]:
+    from ddgs import DDGS
+
+    def _run(use_proxy: str | None) -> list[dict[str, str]]:
+        kwargs: dict[str, Any] = {"timeout": 8}
+        if use_proxy:
+            kwargs["proxy"] = use_proxy
+        raw = list(DDGS(**kwargs).text(query, backend=backend, max_results=max_results))
+        items: list[dict[str, str]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            body = str(entry.get("body") or "").strip()
+            href = str(entry.get("href") or entry.get("url") or "").strip()
+            if title or body:
+                items.append({"title": title[:100], "body": body[:240], "href": href})
+        return items
+
+    attempts = [proxy, None] if proxy else [None]
+    for use_proxy in attempts:
+        try:
+            items = _run(use_proxy)
+            if items:
+                return items
+        except Exception as exc:
+            logger.debug("[dialogflow_cx] 联网搜索尝试失败 (proxy=%s): %s", bool(use_proxy), exc)
+    return []
+
+
+async def run_web_search(
+    query: str,
+    *,
+    max_results: int = 4,
+    backend: str = "auto",
+    proxy: str | None = None,
+) -> list[dict[str, str]]:
+    """Run keyless web search via optional ddgs package without blocking the event loop."""
+    clean_query = (query or "").strip()[:120]
+    if not clean_query:
+        return []
+    try:
+        return await asyncio.to_thread(
+            _sync_ddgs_search,
+            clean_query,
+            max_results=max(1, min(int(max_results), 8)),
+            backend=(backend or "auto").strip() or "auto",
+            proxy=proxy,
+        )
+    except ImportError:
+        logger.info("[dialogflow_cx] 未安装 ddgs，跳过联网搜索（可执行 pip install ddgs 启用）。")
+        return []
+    except Exception as exc:
+        logger.warning("[dialogflow_cx] 联网搜索异常: %s", exc)
+        return []
+
+
+def _clean_suffix_punctuation(text: str, suffix: str) -> str:
+    """Remove punctuation/spaces right before a configured speech suffix."""
+    clean_suffix = (suffix or "").strip()
+    if not text or not clean_suffix:
+        return text
+    escaped = re.escape(clean_suffix)
+    return re.sub(rf"[，,。\.！!？\?、\s]+(?={escaped})", "", text)
+
+
+def _format_search_results(
+    query: str,
+    items: Sequence[dict[str, str]],
+    *,
+    article_title: str = "",
+    article_text: str = "",
+) -> str:
+    if not items and not article_text:
+        return f"【联网搜索结果（关键词：{query}）】\n未查到有效网页摘要，请如实说明不太确定或凭常识简短回答。"
+    lines = [f"【联网搜索结果（关键词：{query}）】"]
+    for idx, item in enumerate(items, start=1):
+        title = item.get("title", "")
+        body = item.get("body", "")
+        lines.append(f"{idx}. {title} — {body}".strip(" —"))
+    if article_text:
+        header = f"【正文全篇摘录（{article_title}）】" if article_title else "【正文全篇摘录】"
+        lines.append(f"\n{header}\n{article_text}")
+    return "\n".join(lines)
+
+
+def _get_ocr_engine() -> Any | None:
+    """Lazy-load optional rapidocr_onnxruntime engine once per process."""
+    global _OCR_ENGINE, _OCR_UNAVAILABLE
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_UNAVAILABLE:
+        return None
+    with _OCR_LOCK:
+        if _OCR_ENGINE is not None:
+            return _OCR_ENGINE
+        if _OCR_UNAVAILABLE:
+            return None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _OCR_ENGINE = RapidOCR()
+            logger.info("[dialogflow_cx] 已加载本地 RapidOCR 引擎，支持图片转文字。")
+            return _OCR_ENGINE
+        except Exception as exc:
+            _OCR_UNAVAILABLE = True
+            logger.info(
+                "[dialogflow_cx] 未启用本地 RapidOCR（可安装 rapidocr-onnxruntime 开启图片转文字）: %s",
+                exc,
+            )
+            return None
+
+
+def _run_ocr_on_bytes(image_bytes: bytes, max_chars: int = 1500) -> str:
+    engine = _get_ocr_engine()
+    if engine is None:
+        return ""
+    result, _ = engine(image_bytes)
+    if not result:
+        return ""
+    lines: list[str] = []
+    for item in result:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            txt = str(item[1] or "").strip()
+            if txt:
+                lines.append(txt)
+    joined = " ".join(lines).strip()
+    return joined[: max(100, int(max_chars))]
+
+
+async def _load_image_bytes(image_ref: str) -> bytes | None:
+    ref = (image_ref or "").strip()
+    if not ref:
+        return None
+    if ref.startswith("data:") and "," in ref:
+        _, b64 = ref.split(",", 1)
+        return base64.b64decode(b64)
+    local_path = Path(ref)
+    if local_path.is_file():
+        return await asyncio.to_thread(local_path.read_bytes)
+    resolved = await resolve_image_ref_to_base64_data(ref)
+    if resolved is None:
+        return None
+    data_url = resolved.to_data_url()
+    if "," in data_url:
+        _, b64 = data_url.split(",", 1)
+        return base64.b64decode(b64)
+    return None
+
+
+async def extract_ocr_notes(
+    image_refs: Sequence[str],
+    *,
+    max_chars: int = 1500,
+) -> list[str]:
+    """Run local RapidOCR on incoming image references and return readable text notes."""
+    if not image_refs:
+        return []
+    if _get_ocr_engine() is None:
+        return [
+            f"[附带 {len(image_refs)} 张图片；未安装 rapidocr-onnxruntime，暂无法识别图片文字]"
+        ]
+
+    notes: list[str] = []
+    for idx, ref in enumerate(image_refs, start=1):
+        try:
+            raw_bytes = await _load_image_bytes(ref)
+            if not raw_bytes:
+                notes.append(f"[图片{idx}：无法读取图片内容]")
+                continue
+            text = await asyncio.to_thread(_run_ocr_on_bytes, raw_bytes, max_chars)
+            if text:
+                notes.append(f"[图片{idx} 文字内容（OCR识别）：{text}]")
+            else:
+                notes.append(f"[图片{idx}：图中未检测到明显文字]")
+        except Exception as exc:
+            logger.warning("[dialogflow_cx] 本地图片 OCR 识别失败: %s", exc)
+            notes.append(f"[图片{idx}：图片识别失败]")
+    return notes
+
+
+def _extract_latest_context_images(contexts: Sequence[dict[str, Any]]) -> list[str]:
+    """Collect image URLs from the latest user context turn when image_urls arg is empty."""
+    if not contexts:
+        return []
+    last = contexts[-1]
+    if not isinstance(last, dict) or str(last.get("role") or "").lower() != "user":
+        return []
+    content = last.get("content")
+    if not isinstance(content, list):
+        return []
+    refs: list[str] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "").lower() == "image_url":
+            img = item.get("image_url")
+            url = img.get("url") if isinstance(img, dict) else img
+            if isinstance(url, str) and url.strip():
+                refs.append(url.strip())
+    return refs
+
+
+def _register_or_update_provider_adapter(
+    provider_type_name: str,
+    desc: str,
+    *,
+    provider_type: ProviderType,
+    default_config_tmpl: dict[str, Any],
+    provider_display_name: str,
+):
+    """Register a provider adapter safely across AstrBot hot-reloads."""
+
+    def decorator(cls):
+        tmpl = copy.deepcopy(default_config_tmpl)
+        tmpl.setdefault("type", provider_type_name)
+        tmpl.setdefault("enable", False)
+        tmpl.setdefault("id", provider_type_name)
+
+        if provider_type_name in provider_cls_map:
+            meta = provider_cls_map[provider_type_name]
+            meta.desc = desc
+            meta.provider_type = provider_type
+            meta.cls_type = cls
+            meta.default_config_tmpl = tmpl
+            meta.provider_display_name = provider_display_name
+            logger.debug("Updated reloaded provider adapter: %s", provider_type_name)
+            return cls
+
+        return register_provider_adapter(
+            provider_type_name,
+            desc,
+            provider_type=provider_type,
+            default_config_tmpl=tmpl,
+            provider_display_name=provider_display_name,
+        )(cls)
+
+    return decorator
+
+
+def _candidate_key_dirs() -> list[Path]:
+    dirs: list[Path] = [PLUGIN_DIR]
+    try:
+        data_dir = Path(get_astrbot_data_path()).resolve()
+        if data_dir not in dirs:
+            dirs.append(data_dir)
+    except Exception:
+        pass
+    cwd = Path.cwd().resolve()
+    if cwd not in dirs:
+        dirs.append(cwd)
+    return dirs
+
+
+def _build_cx_config(provider_config: dict[str, Any]) -> CXConfig:
+    env_defaults = load_env_file(PLUGIN_DIR / "config.env")
+    raw_key_input = (
+        str(provider_config.get("cx_key_file") or "").strip()
+        or env_defaults.get("CX_KEY_FILE", "")
+        or "gcp-cx-key.json"
+    )
+    inline_info = parse_inline_service_account_json(raw_key_input)
+    key_path = None if inline_info is not None else resolve_key_path(raw_key_input, _candidate_key_dirs())
+
+    project_id = (
+        str(provider_config.get("cx_project_id") or "").strip()
+        or (str(inline_info.get("project_id") or "").strip() if inline_info else "")
+        or env_defaults.get("CX_PROJECT_ID", "")
+    )
+    location = (
+        str(provider_config.get("cx_location") or "").strip()
+        or env_defaults.get("CX_LOCATION", "")
+        or "global"
+    )
+    agent_id = (
+        str(provider_config.get("cx_agent_id") or "").strip()
+        or env_defaults.get("CX_AGENT_ID", "")
+    )
+    language_code = (
+        str(provider_config.get("cx_language_code") or "").strip()
+        or env_defaults.get("CX_LANGUAGE_CODE", "")
+        or "zh-cn"
+    )
+    proxy = (
+        str(provider_config.get("proxy") or "").strip()
+        or env_defaults.get("CX_PROXY", "")
+        or None
+    )
+    timeout = float(provider_config.get("timeout") or 45)
+    return CXConfig(
+        key_file=key_path,
+        project_id=project_id,
+        location=location,
+        agent_id=agent_id,
+        language_code=language_code,
+        proxy=proxy,
+        timeout=timeout,
+        service_account_info=inline_info,
+    )
+
+
+def _flatten_content(content: Any) -> str:
+    """Convert AstrBot/OpenAI message content into compact text without raw base64 blobs."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+                continue
+            if not isinstance(item, dict):
+                dumped = getattr(item, "model_dump", None)
+                if callable(dumped):
+                    item = dumped()
+                else:
+                    continue
+            item_type = str(item.get("type") or "").lower()
+            if item_type == "text":
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    parts.append(txt)
+            elif item_type in {"image_url", "image"}:
+                parts.append("[图片]")
+            elif item_type in {"audio_url", "input_audio", "audio"}:
+                parts.append("[音频]")
+            elif item_type in {"video_url", "video"}:
+                parts.append("[视频]")
+        return " ".join(parts).strip()
+    return str(content).strip()
+
+
+def serialize_astrbot_request(
+    *,
+    prompt: str | None = None,
+    contexts: Sequence[dict[str, Any]] | None = None,
+    system_prompt: str | None = None,
+    extra_user_content_parts: Sequence[Any] | None = None,
+    tool_calls_result: ToolCallsResult | Sequence[ToolCallsResult] | None = None,
+    image_urls: Sequence[str] | None = None,
+    audio_urls: Sequence[str] | None = None,
+    image_notes: Sequence[str] | None = None,
+    max_system_chars: int = 2600,
+    max_history_chars: int = 3500,
+) -> str:
+    """Serialize AstrBot chat inputs into a single Dialogflow CX Playbook prompt."""
+    system_parts: list[str] = []
+    if system_prompt and system_prompt.strip():
+        system_parts.append(system_prompt.strip())
+
+    history_lines: list[str] = []
+    for msg in contexts or ():
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").lower()
+        text = _flatten_content(msg.get("content"))
+        if role == "system":
+            if text:
+                system_parts.append(text)
+        elif role == "user":
+            if text:
+                history_lines.append(f"用户：{text}")
+        elif role == "assistant":
+            if text:
+                history_lines.append(f"助手：{text}")
+        elif role == "tool":
+            if text:
+                history_lines.append(f"[工具结果] {text}")
+
+    if tool_calls_result:
+        results = (
+            [tool_calls_result]
+            if isinstance(tool_calls_result, ToolCallsResult)
+            else list(tool_calls_result)
+        )
+        for item in results:
+            for msg in item.to_openai_messages():
+                if msg.get("role") == "tool":
+                    t = _flatten_content(msg.get("content"))
+                    if t:
+                        history_lines.append(f"[工具结果] {t}")
+
+    current_parts: list[str] = []
+    if prompt and prompt.strip():
+        current_parts.append(prompt.strip())
+
+    if extra_user_content_parts:
+        extra_text = _flatten_content(list(extra_user_content_parts))
+        if extra_text:
+            current_parts.append(extra_text)
+
+    if image_notes:
+        current_parts.extend(note for note in image_notes if note and note.strip())
+    elif image_urls:
+        current_parts.append(
+            f"[附带 {len(image_urls)} 张图片；当前 Dialogflow CX 文本通道不直接解析原始画面]"
+        )
+    if audio_urls:
+        current_parts.append(
+            f"[附带 {len(audio_urls)} 段音频；建议开启 AstrBot STT 语音转文字]"
+        )
+
+    current_input = "\n".join(current_parts).strip()
+    if not current_input and history_lines and history_lines[-1].startswith("用户："):
+        current_input = history_lines.pop()[3:].strip()
+    elif (
+        image_notes
+        and not (prompt and prompt.strip())
+        and history_lines
+        and history_lines[-1].startswith("用户：")
+    ):
+        latest_user = history_lines.pop()[3:].strip()
+        current_input = f"{latest_user}\n{current_input}".strip()
+
+    return format_chat_prompt(
+        system_prompt="\n\n".join(system_parts),
+        history_lines=history_lines[-16:],
+        current_input=current_input or "请继续回复。",
+        max_system_chars=max_system_chars,
+        max_history_chars=max_history_chars,
+        reply_hint="请结合【最近对话上下文】自然延续上一句的话题直接回复（不要忘记刚说过的话，不要结束会话，不要输出多余前缀）：",
+    )
+
+
+def _read_pcm16_wav(wav_path: Path, ffmpeg_path: str = "") -> tuple[bytes, int]:
+    """Read mono 16-bit PCM bytes + sample rate from WAV, transcoding via ffmpeg if needed."""
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        if channels == 1 and sampwidth == 2 and framerate in {8000, 16000, 24000, 32000, 44100, 48000}:
+            return wf.readframes(wf.getnframes()), framerate
+
+    ffmpeg_bin = ffmpeg_path.strip() or shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError(
+            "语音文件不是单声道 16-bit PCM WAV，且未检测到 ffmpeg；请安装 ffmpeg 或在配置中填写 ffmpeg_path。"
+        )
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        out_path = Path(tmp.name)
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-sample_fmt",
+                "s16",
+                str(out_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        with wave.open(str(out_path), "rb") as wf:
+            return wf.readframes(wf.getnframes()), wf.getframerate()
+    finally:
+        out_path.unlink(missing_ok=True)
+
+
+@_register_or_update_provider_adapter(
+    CHAT_PROVIDER_TYPE,
+    "Google Cloud Conversational Agents（Dialogflow CX Playbooks）轻量化对话提供商",
+    provider_type=ProviderType.CHAT_COMPLETION,
+    default_config_tmpl=CHAT_DEFAULT_CONFIG_TMPL,
+    provider_display_name="Dialogflow CX (Google Cloud)",
+)
+class DialogflowCXChatProvider(Provider):
+    """AstrBot Chat Completion provider backed by Dialogflow CX Playbooks."""
+
+    def __init__(self, provider_config: dict, provider_settings: dict) -> None:
+        super().__init__(provider_config, provider_settings)
+        self.cx_config = _build_cx_config(provider_config)
+        self.cx_client = DialogflowCXClient(self.cx_config)
+        self.max_system_chars = int(provider_config.get("max_system_chars") or 2600)
+        self.max_history_chars = int(provider_config.get("max_history_chars") or 3500)
+        self.set_model(str(provider_config.get("model") or "dialogflow-cx-playbook"))
+
+    def _effective_search_mode(self) -> str:
+        mode = str(_cfg_value(self.provider_config, "web_search_mode", "")).strip().lower()
+        if mode in {"off", "builtin", "aux_llm"}:
+            return mode
+        # Backward compatibility for older enable_auto_search boolean configs.
+        legacy = _cfg_value(self.provider_config, "enable_auto_search", True)
+        return "builtin" if legacy else "off"
+
+    def get_current_key(self) -> str:
+        if self.cx_config.service_account_info is not None:
+            return "<inline-service-account-json>"
+        return str(self.cx_config.key_file or "")
+
+    def set_key(self, key: str) -> None:
+        clean = (key or "").strip()
+        if not clean:
+            return
+        inline_info = parse_inline_service_account_json(clean)
+        if inline_info is not None:
+            self.cx_config.service_account_info = inline_info
+            self.cx_config.key_file = None
+        else:
+            self.cx_config.service_account_info = None
+            self.cx_config.key_file = resolve_key_path(clean, _candidate_key_dirs())
+
+    async def get_models(self) -> list[str]:
+        return [self.get_model() or "dialogflow-cx-playbook"]
+
+    async def _maybe_distill_with_aux_llm(self, topic: str, raw_material: str) -> str:
+        if self._effective_search_mode() != "aux_llm":
+            return ""
+        api_base = str(_cfg_value(self.provider_config, "aux_api_base", "")).strip()
+        api_key = str(_cfg_value(self.provider_config, "aux_api_key", "")).strip()
+        model = str(_cfg_value(self.provider_config, "aux_model", "")).strip()
+        use_proxy = bool(_cfg_value(self.provider_config, "aux_use_proxy", False))
+        if not api_base or not model:
+            return ""
+        return await summarize_with_aux_llm(
+            query_or_topic=topic,
+            raw_material=raw_material,
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            proxy=self.cx_client._active_proxy if use_proxy else None,
+        )
+
+    async def text_chat(
+        self,
+        prompt: str | None = None,
+        session_id: str | None = None,
+        image_urls: list[str] | None = None,
+        audio_urls: list[str] | None = None,
+        func_tool: ToolSet | None = None,
+        contexts: list[Message] | list[dict] | None = None,
+        system_prompt: str | None = None,
+        tool_calls_result: ToolCallsResult | list[ToolCallsResult] | None = None,
+        model: str | None = None,
+        extra_user_content_parts: list[ContentPart] | None = None,
+        tool_choice: Literal["auto", "required"] = "auto",
+        request_max_retries: int | None = None,
+        **kwargs,
+    ) -> LLMResponse:
+        del session_id, func_tool, model, tool_choice, request_max_retries, kwargs
+
+        enable_local_ocr = bool(_cfg_value(self.provider_config, "enable_local_ocr", True))
+        ocr_max_chars = int(_cfg_value(self.provider_config, "ocr_max_chars", 1500) or 1500)
+        search_mode = self._effective_search_mode()
+        search_max_results = int(_cfg_value(self.provider_config, "search_max_results", 4) or 4)
+        search_backend = str(_cfg_value(self.provider_config, "search_backend", "auto") or "auto").strip()
+        search_read_full_article = bool(_cfg_value(self.provider_config, "search_read_full_article", True))
+        search_article_max_chars = int(_cfg_value(self.provider_config, "search_article_max_chars", 3200) or 3200)
+        strip_suffix = str(_cfg_value(self.provider_config, "strip_punct_before_suffix", "") or "").strip()
+
+        dict_contexts = self._ensure_message_to_dicts(contexts)
+        image_notes: list[str] = []
+        if enable_local_ocr:
+            target_images = list(image_urls or ()) or _extract_latest_context_images(dict_contexts)
+            if target_images:
+                image_notes = await extract_ocr_notes(target_images, max_chars=ocr_max_chars)
+
+        full_prompt = serialize_astrbot_request(
+            prompt=prompt,
+            contexts=dict_contexts,
+            system_prompt=system_prompt,
+            extra_user_content_parts=extra_user_content_parts,
+            tool_calls_result=tool_calls_result,
+            image_urls=image_urls,
+            audio_urls=audio_urls,
+            image_notes=image_notes,
+            max_system_chars=self.max_system_chars,
+            max_history_chars=self.max_history_chars,
+        )
+        offer_search = (search_mode != "off") and _should_offer_auto_search(full_prompt)
+        first_prompt = f"{_AUTO_SEARCH_INSTRUCTION}\n\n{full_prompt}" if offer_search else full_prompt
+        reply = await self.cx_client.detect_intent_text(first_prompt)
+        if not reply:
+            logger.warning(
+                "[dialogflow_cx] 首次返回空文本（可能触发 END_SESSION），正在以精简上下文自动重试一次。"
+            )
+            sys_msgs = [
+                m for m in dict_contexts
+                if isinstance(m, dict) and str(m.get("role") or "").lower() == "system"
+            ]
+            non_sys = [
+                m for m in dict_contexts
+                if not (isinstance(m, dict) and str(m.get("role") or "").lower() == "system")
+            ]
+            compact_contexts = [*sys_msgs[:1], *non_sys[-8:]] if dict_contexts else None
+            compact_prompt = serialize_astrbot_request(
+                prompt=prompt,
+                contexts=compact_contexts,
+                system_prompt=system_prompt,
+                extra_user_content_parts=extra_user_content_parts,
+                tool_calls_result=tool_calls_result,
+                image_urls=image_urls,
+                audio_urls=audio_urls,
+                image_notes=image_notes,
+                max_system_chars=min(self.max_system_chars, 1600),
+                max_history_chars=min(self.max_history_chars, 2000),
+            )
+            reply = await self.cx_client.detect_intent_text(compact_prompt)
+
+        # Model-driven self-initiated web search / single-article full read (capped at 1 round).
+        if offer_search and reply:
+            search_match = _SEARCH_TAG_RE.search(reply)
+            read_match = _READ_TAG_RE.search(reply) if not search_match else None
+            if search_match:
+                query = search_match.group(1).strip()
+                logger.info("[dialogflow_cx] 模型触发自主联网搜索 (%s): %s", search_mode, query)
+                items = await run_web_search(
+                    query,
+                    max_results=search_max_results,
+                    backend=search_backend,
+                    proxy=self.cx_client._active_proxy,
+                )
+                article_title = ""
+                article_text = ""
+                if search_read_full_article and items:
+                    for candidate in items[:2]:
+                        href = candidate.get("href") or ""
+                        if not href:
+                            continue
+                        fetched = await fetch_article_text(
+                            href,
+                            max_chars=search_article_max_chars,
+                            proxy=self.cx_client._active_proxy,
+                        )
+                        if fetched:
+                            article_title = candidate.get("title") or href
+                            article_text = fetched
+                            break
+                raw_block = _format_search_results(
+                    query,
+                    items,
+                    article_title=article_title,
+                    article_text=article_text,
+                )
+                distilled = await self._maybe_distill_with_aux_llm(query, raw_block)
+                final_block = (
+                    f"【辅助模型整理的联网摘要（关键词：{query}）】\n{distilled}"
+                    if distilled
+                    else raw_block
+                )
+                followup_prompt = (
+                    f"{full_prompt}\n\n{final_block}\n\n"
+                    "请根据以上刚查到的真实资料，严格按角色人设用自然口语直接回答用户（本轮严禁再输出 [SEARCH: ...] 或 [READ: ...] 标签，不要结束会话）："
+                )
+                second_reply = await self.cx_client.detect_intent_text(followup_prompt)
+                cleaned_second = _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", second_reply or "")).strip()
+                if not cleaned_second and article_text:
+                    compact_block = _format_search_results(
+                        query, items[:3], article_title=article_title, article_text=article_text[:1200]
+                    )
+                    compact_followup = (
+                        f"用户问：{prompt or '请回答最新消息'}\n\n{compact_block}\n\n"
+                        "请用自然简短口语直接回答用户（不要输出任何方括号标签，不要结束会话）："
+                    )
+                    retry_reply = await self.cx_client.detect_intent_text(compact_followup)
+                    cleaned_second = _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", retry_reply or "")).strip()
+                reply = (
+                    cleaned_second
+                    or _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", reply)).strip()
+                    or "刚去帮你搜了一下，结果有点零散，你再说具体点我接着查~"
+                )
+            elif read_match and search_read_full_article:
+                target_url = read_match.group(1).strip()
+                logger.info("[dialogflow_cx] 模型触发单篇网页全文阅读: %s", target_url)
+                article_text = await fetch_article_text(
+                    target_url,
+                    max_chars=search_article_max_chars,
+                    proxy=self.cx_client._active_proxy,
+                )
+                if article_text:
+                    distilled = await self._maybe_distill_with_aux_llm(target_url, article_text)
+                    article_block = (
+                        f"【辅助模型整理的网页要点（{target_url}）】\n{distilled}"
+                        if distilled
+                        else f"【网页正文全篇摘录（{target_url}）】\n{article_text}"
+                    )
+                else:
+                    article_block = (
+                        f"【网页读取结果】未能读取 {target_url} 的公开正文内容（可能需要浏览器动态加载或有访问限制），请自然告知用户。"
+                    )
+                followup_prompt = (
+                    f"{full_prompt}\n\n{article_block}\n\n"
+                    "请根据以上刚读到的网页结果，严格按角色人设用自然口语直接回答用户（本轮严禁再输出 [READ: ...] 或 [SEARCH: ...] 标签，不要结束会话）："
+                )
+                second_reply = await self.cx_client.detect_intent_text(followup_prompt)
+                cleaned_second = _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", second_reply or "")).strip()
+                if not cleaned_second:
+                    compact_followup = (
+                        f"网页读取结果：\n{article_block[:1600]}\n\n"
+                        "请用自然简短中文口语告诉用户结果（不要输出任何方括号标签，不要结束会话）："
+                    )
+                    retry_reply = await self.cx_client.detect_intent_text(compact_followup)
+                    cleaned_second = _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", retry_reply or "")).strip()
+                reply = (
+                    cleaned_second
+                    or _READ_TAG_RE.sub("", _SEARCH_TAG_RE.sub("", reply)).strip()
+                    or "这个网页刚才打不开正文，你把关键内容截个图发我看看？"
+                )
+
+        if strip_suffix and reply:
+            reply = _clean_suffix_punctuation(reply, strip_suffix)
+
+        return LLMResponse(
+            role="assistant",
+            completion_text=reply,
+            result_chain=MessageChain().message(reply),
+            finish_reason="stop",
+        )
+
+    async def text_chat_stream(
+        self,
+        prompt: str | None = None,
+        session_id: str | None = None,
+        image_urls: list[str] | None = None,
+        audio_urls: list[str] | None = None,
+        func_tool: ToolSet | None = None,
+        contexts: list[Message] | list[dict] | None = None,
+        system_prompt: str | None = None,
+        tool_calls_result: ToolCallsResult | list[ToolCallsResult] | None = None,
+        model: str | None = None,
+        tool_choice: Literal["auto", "required"] = "auto",
+        request_max_retries: int | None = None,
+        **kwargs,
+    ) -> AsyncGenerator[LLMResponse, None]:
+        resp = await self.text_chat(
+            prompt=prompt,
+            session_id=session_id,
+            image_urls=image_urls,
+            audio_urls=audio_urls,
+            func_tool=func_tool,
+            contexts=contexts,
+            system_prompt=system_prompt,
+            tool_calls_result=tool_calls_result,
+            model=model,
+            tool_choice=tool_choice,
+            request_max_retries=request_max_retries,
+            **kwargs,
+        )
+        yield LLMResponse(
+            role=resp.role,
+            completion_text=resp.completion_text,
+            result_chain=resp.result_chain,
+            is_chunk=False,
+            finish_reason=resp.finish_reason,
+        )
+
+    async def terminate(self) -> None:
+        self.cx_client.close()
+
+
+@_register_or_update_provider_adapter(
+    STT_PROVIDER_TYPE,
+    "Google Cloud Dialogflow CX AudioInput 语音转文字（可选，默认关闭）",
+    provider_type=ProviderType.SPEECH_TO_TEXT,
+    default_config_tmpl=STT_DEFAULT_CONFIG_TMPL,
+    provider_display_name="Dialogflow CX STT (Google Cloud)",
+)
+class DialogflowCXSTTProvider(STTProvider):
+    """Optional STT provider using Dialogflow CX AudioInput transcription."""
+
+    def __init__(self, provider_config: dict, provider_settings: dict) -> None:
+        super().__init__(provider_config, provider_settings)
+        self.cx_config = _build_cx_config(provider_config)
+        self.cx_client = DialogflowCXClient(self.cx_config)
+        self.ffmpeg_path = str(provider_config.get("ffmpeg_path") or "").strip()
+
+    async def get_text(self, audio_url: str) -> str:
+        async with MediaResolver(
+            audio_url,
+            media_type="audio",
+            default_suffix=".wav",
+        ).as_path(target_format="wav") as audio:
+            pcm_bytes, sample_rate = await asyncio.to_thread(
+                _read_pcm16_wav,
+                Path(audio.path),
+                self.ffmpeg_path,
+            )
+        return await self.cx_client.detect_intent_audio(
+            pcm_bytes,
+            sample_rate_hertz=sample_rate,
+        )
+
+    async def terminate(self) -> None:
+        self.cx_client.close()

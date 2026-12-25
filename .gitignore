@@ -1,0 +1,20 @@
+# Python / uv / pytest
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & private persona/runtime configs (NEVER commit!)
+config.env
+persona.txt
+gcp-cx-key.json
+*-key.json
+*service-account*.json
+*credentials*.json
+
+# Logs, AstrBot runtime cache & OS junk
+data/
+*.log
+.DS_Store
+Thumbs.db

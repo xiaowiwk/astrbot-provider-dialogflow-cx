@@ -1,0 +1,149 @@
+{
+  "web_search_mode": {
+    "description": "联网搜索模式",
+    "type": "string",
+    "default": "builtin",
+    "options": [
+      "off",
+      "builtin",
+      "aux_llm"
+    ],
+    "labels": [
+      "关闭联网搜索",
+      "插件内置免 Key 联网搜索（推荐，零费用）",
+      "接入免费/轻量小模型整理搜索摘要（OpenAI 兼容接口）"
+    ],
+    "hint": "提示：选择「内置免 Key」即可零成本自动搜索并深读 1 篇网页正文；也可以选「接入免费/轻量小模型」（如硅基流动、Groq、DeepSeek 或本地 Ollama）先把长网页压成精炼摘要再喂给 Dialogflow CX，更稳且不易触发长文截断。"
+  },
+  "search_backend": {
+    "description": "内置搜索引擎后端",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "duckduckgo",
+      "brave",
+      "wikipedia"
+    ],
+    "labels": [
+      "自动选择（推荐）",
+      "DuckDuckGo",
+      "Brave",
+      "Wikipedia"
+    ],
+    "condition": {
+      "web_search_mode": [
+        "builtin",
+        "aux_llm"
+      ]
+    },
+    "hint": "依赖可选包 ddgs（pip install ddgs）；未安装时自动跳过联网搜索。"
+  },
+  "search_max_results": {
+    "description": "单次搜索返回条数",
+    "type": "int",
+    "default": 4,
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    },
+    "condition": {
+      "web_search_mode": [
+        "builtin",
+        "aux_llm"
+      ]
+    },
+    "hint": "建议 3~5 条，过多会增加上下文长度。"
+  },
+  "search_read_full_article": {
+    "description": "允许深读最多 1 篇公开网页正文",
+    "type": "bool",
+    "default": true,
+    "condition": {
+      "web_search_mode": [
+        "builtin",
+        "aux_llm"
+      ]
+    },
+    "hint": "开启后会自动抓取最相关的一篇公开网页正文（内置本地/内网 SSRF 安全拦截与 6 秒超时）。"
+  },
+  "search_article_max_chars": {
+    "description": "单篇网页正文最大读取字数",
+    "type": "int",
+    "default": 3200,
+    "slider": {
+      "min": 800,
+      "max": 6000,
+      "step": 200
+    },
+    "condition": {
+      "web_search_mode": [
+        "builtin",
+        "aux_llm"
+      ]
+    },
+    "hint": "防止超长网页撑爆 Dialogflow CX 提示词窗口。"
+  },
+  "aux_api_base": {
+    "description": "辅助小模型 API Base URL（OpenAI 兼容）",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "web_search_mode": "aux_llm"
+    },
+    "hint": "可填写任意免费或低价 OpenAI 兼容接口，例如 https://api.siliconflow.cn/v1 、https://api.groq.com/openai/v1 或本地 Ollama http://127.0.0.1:11434/v1 。"
+  },
+  "aux_api_key": {
+    "description": "辅助小模型 API Key",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "web_search_mode": "aux_llm"
+    },
+    "hint": "本地 Ollama 可留空；云端免费小模型填入对应 API Key。"
+  },
+  "aux_model": {
+    "description": "辅助小模型名称",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "web_search_mode": "aux_llm"
+    },
+    "hint": "例如 Qwen/Qwen2.5-7B-Instruct、llama-3.1-8b-instant、qwen3:4b 等。留空或调用失败时自动回退为内置原始摘要。"
+  },
+  "aux_use_proxy": {
+    "description": "辅助小模型复用 Dialogflow CX 代理",
+    "type": "bool",
+    "default": false,
+    "condition": {
+      "web_search_mode": "aux_llm"
+    },
+    "hint": "访问国内接口或本地 Ollama 请保持关闭；访问海外免费小模型（如 Groq）时可开启。"
+  },
+  "enable_local_ocr": {
+    "description": "启用本地免费图片转文字（RapidOCR）",
+    "type": "bool",
+    "default": true,
+    "hint": "可选功能：在 AstrBot 环境安装 rapidocr-onnxruntime 后，可离线提取聊天截图/带字图片中的文字注入上下文；未安装时自动优雅降级，不影响运行。"
+  },
+  "ocr_max_chars": {
+    "description": "单张图片 OCR 最大提取字数",
+    "type": "int",
+    "default": 1500,
+    "slider": {
+      "min": 300,
+      "max": 4000,
+      "step": 100
+    },
+    "condition": {
+      "enable_local_ocr": true
+    }
+  },
+  "strip_punct_before_suffix": {
+    "description": "可选：清理指定句尾口癖前的标点",
+    "type": "string",
+    "default": "",
+    "hint": "默认留空不做任何文本改写；若人设要求特定句尾词前不加逗号/句号，可在此填写该词。"
+  }
+}
