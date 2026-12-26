@@ -204,3 +204,53 @@ def test_project_versions_stay_in_sync() -> None:
 
     assert meta_ver and pyproject_ver and main_ver
     assert meta_ver.group(1) == pyproject_ver.group(1) == main_ver.group(1)
+
+
+def test_probe_python_modules_handles_missing_parent_package() -> None:
+    import sys
+
+    result = setup_astrbot.probe_python_modules(
+        Path(sys.executable),
+        ["json", "nonexistent_parent_pkg_xyz.submod"],
+    )
+    assert result == {"json": True, "nonexistent_parent_pkg_xyz.submod": False}
+
+
+def test_parse_console_url_and_cli_console_url_option(tmp_path: Path, monkeypatch) -> None:
+    url = (
+        "https://conversational-agents.cloud.google.com/projects/my-proj-123"
+        "/locations/us-central1/agents/11111111-2222-3333-4444-555555555555/playbooks"
+    )
+    parsed = setup_astrbot.parse_console_url(url)
+    assert parsed == {
+        "project_id": "my-proj-123",
+        "location": "us-central1",
+        "agent_id": "11111111-2222-3333-4444-555555555555",
+    }
+
+    astrbot_dir = tmp_path / "AstrBot"
+    data_dir = astrbot_dir / "data"
+    (data_dir / "plugins" / setup_astrbot.PLUGIN_FOLDER_NAME).mkdir(parents=True)
+    cmd_cfg = data_dir / "cmd_config.json"
+    cmd_cfg.write_text(json.dumps({"provider": [], "provider_sources": []}), encoding="utf-8")
+
+    monkeypatch.setattr(setup_astrbot, "load_env_file", lambda _p: {})
+    rc = setup_astrbot.main(
+        [
+            "--astrbot-dir",
+            str(astrbot_dir),
+            "--key-file",
+            "/tmp/sa.json",
+            "--console-url",
+            url,
+            "--proxy",
+            "无",
+            "--skip-deps",
+        ]
+    )
+    assert rc == 0
+    data = json.loads(cmd_cfg.read_text(encoding="utf-8"))
+    src = next(s for s in data["provider_sources"] if s["id"] == "dialogflow_cx")
+    assert src["cx_project_id"] == "my-proj-123"
+    assert src["cx_location"] == "us-central1"
+    assert src["cx_agent_id"] == "11111111-2222-3333-4444-555555555555"

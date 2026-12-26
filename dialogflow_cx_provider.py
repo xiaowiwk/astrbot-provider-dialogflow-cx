@@ -89,9 +89,9 @@ CHAT_DEFAULT_CONFIG_TMPL: dict[str, Any] = {
     "cx_language_code": "zh-cn",
     "proxy": "",
     "timeout": 45,
-    "max_system_chars": 2600,
+    "max_system_chars": 6000,
     "max_history_chars": 3500,
-    "modalities": ["text", "image"],
+    "modalities": ["text", "image", "tool_use"],
 }
 
 STT_DEFAULT_CONFIG_TMPL: dict[str, Any] = {
@@ -1016,7 +1016,7 @@ def serialize_astrbot_request(
     image_urls: Sequence[str] | None = None,
     audio_urls: Sequence[str] | None = None,
     image_notes: Sequence[str] | None = None,
-    max_system_chars: int = 2600,
+    max_system_chars: int = 6000,
     max_history_chars: int = 3500,
     structured_json: bool = False,
 ) -> str:
@@ -1160,7 +1160,7 @@ class DialogflowCXChatProvider(Provider):
         super().__init__(provider_config, provider_settings)
         self.cx_config = _build_cx_config(provider_config)
         self.cx_client = DialogflowCXClient(self.cx_config)
-        self.max_system_chars = int(provider_config.get("max_system_chars") or 2600)
+        self.max_system_chars = int(provider_config.get("max_system_chars") or 6000)
         self.max_history_chars = int(provider_config.get("max_history_chars") or 3500)
         self.set_model(str(provider_config.get("model") or "dialogflow-cx-playbook"))
 

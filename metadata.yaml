@@ -1,7 +1,7 @@
 name: astrbot_plugin_dialogflow_cx
 display_name: Dialogflow CX 提供商（Google Cloud Conversational Agents）
 desc: AstrBot 4.x 原生模型提供商小插件，将 Google Cloud Conversational Agents（Dialogflow CX Playbooks）对话额度无缝接入 AstrBot，支持 WebUI 直填密钥、隔离代理与换节点自愈、可选免 Key 联网精读 3 篇/小模型摘要、可选 OCR/视觉小模型看图与动图、通用 AstrBot 工具调用桥接。
-version: 0.4.2
+version: 0.4.3
 author: xiaowiwk
 repo: https://github.com/xiaowiwk/astrbot-provider-dialogflow-cx
 category: provider_adapter

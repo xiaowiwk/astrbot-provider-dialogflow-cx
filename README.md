@@ -47,17 +47,15 @@
 4. 打开 **服务账号页**，确保账号具备 **`Dialogflow API Client`** 角色，点右侧三点菜单 **管理密钥 → 添加键 → 创建新密钥 → JSON**，下载私钥文件到本地（建议在结算页查看「赠金」确认专项试用额度已激活）。
 
 ### 第 2 步：直接交给你的本地 AI 助手自动安装（推荐）
-把下面这段话复制发给能操作本机的 AI 助手（如 Claude Code、Codex、Antigravity 等），即可自动完成拉取、安装、配置与连通性体检：
+把下面这段话复制发给能操作本机的 AI 助手（如 Claude Code、Codex、Antigravity 等），自动拉取仓库、安装依赖、配置并完成 `--doctor` 连通性体检（`Project ID` 与系统代理均可自动识别）：
 
 ```text
-请帮我把 GitHub 仓库 xiaowiwk/astrbot-provider-dialogflow-cx 安装到我本机的 AstrBot 中，
-按仓库 README 与 scripts/setup_astrbot.py 完成配置并运行 --doctor 体检。
-- 我的 Google Cloud 服务账号 JSON 密钥本地路径：<填你的 JSON 路径>
-- Project ID：<填地址栏 projects/ 后面的值>
-- Agent ID：<填地址栏 agents/ 后面的值>
-- 代理地址（如不需要请写无）：<例如 http://127.0.0.1:7897>
-请保护好我的密钥，不要上传或打印私钥内容。
+请帮我把 GitHub 仓库 https://github.com/xiaowiwk/astrbot-provider-dialogflow-cx 安装到我本机的 AstrBot，并运行 --doctor 体检确保连通。
+- 我的 GCP 服务账号 JSON 密钥路径：<拖入文件或填路径>
+请从 JSON 自动读取 project_id、自动探测本机 AstrBot 目录与系统代理；若需要 Agent ID，先尝试用该密钥查询我项目下的 Agent，查不到或有多个时再问我。全程不要打印或上传私钥内容。
 ```
+
+> **提示**：服务账号 JSON 本身不含 `Agent ID`；如果希望一次对话不追问、直接一把通，在上面多贴一行 `- Conversational Agents 控制台链接：<直接粘贴地址栏完整 URL>`（`scripts/setup_astrbot.py --console-url` 会自动解析 `Agent ID` 与区域）。
 
 ### 第 2 步（备选）：手动安装到 AstrBot
 - **AstrBot WebUI**：进入 **插件 → 安装插件**，填入本仓库地址 `https://github.com/xiaowiwk/astrbot-provider-dialogflow-cx` 即可安装。
@@ -80,15 +78,13 @@
 `scripts/setup_astrbot.py` 启动时不依赖任何第三方包，支持直接通过命令行参数传入 GCP 凭据（也兼容仓库根目录的 `config.env`），并会自动向 AstrBot 的 Python 环境安装核心依赖（`google-auth` / `httpx` / `requests`）：
 
 ```bash
-# 1. 只读预览将执行的配置变更（不改文件、不装依赖）
+# 1. 只读预览将执行的配置变更（不改文件、不装依赖；支持 --console-url 自动解析 Project/Agent/区域）
 python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> \
-  --key-file <JSON路径> --project-id <Project ID> --agent-id <Agent ID> \
-  --proxy <代理地址或填无> --dry-run
+  --key-file <JSON路径> --console-url <控制台地址栏链接> --dry-run
 
 # 2. 自动联接插件、向 AstrBot 环境安装核心+可选依赖并备份/更新配置
 python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> \
-  --key-file <JSON路径> --project-id <Project ID> --agent-id <Agent ID> \
-  --proxy <代理地址或填无> --install-extras
+  --key-file <JSON路径> --console-url <控制台地址栏链接> --install-extras
 
 # 3. 运行脱敏环境与实时连通性体检（自动探测 AstrBot 的 Python 环境）
 python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> --doctor

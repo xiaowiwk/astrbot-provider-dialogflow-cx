@@ -181,7 +181,13 @@ def format_chat_prompt(
     if clean_system:
         sys_limit = max(300, int(max_system_chars))
         if len(clean_system) > sys_limit:
-            clean_system = clean_system[:sys_limit].rstrip()
+            # Preserve both head (persona) and tail (plugin-injected instructions like meme/tool catalogs).
+            tail_budget = min(sys_limit // 2, max(600, int(sys_limit * 0.45)))
+            head_budget = max(200, sys_limit - tail_budget - 16)
+            clean_system = (
+                f"{clean_system[:head_budget].rstrip()}\n...[已省略中间部分]...\n"
+                f"{clean_system[-tail_budget:].lstrip()}"
+            )
         sections.append(f"【角色人设与系统规则】\n{clean_system}")
 
     clean_history = "\n".join(line for line in history_lines if line and line.strip())

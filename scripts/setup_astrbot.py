@@ -27,6 +27,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -124,6 +125,24 @@ def resolve_key_path(
     return (fallback_base / candidate).resolve()
 
 
+def parse_console_url(raw: str) -> dict[str, str]:
+    """Extract project_id, location, and agent_id from a Dialogflow CX console URL or resource path."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    match = re.search(
+        r"projects/([^/?#\s]+)/locations/([^/?#\s]+)/agents/([^/?#\s]+)",
+        text,
+    )
+    if not match:
+        return {}
+    return {
+        "project_id": match.group(1),
+        "location": match.group(2),
+        "agent_id": match.group(3),
+    }
+
+
 def normalize_proxy_input(raw: str | None) -> str:
     """Normalize user-provided proxy string; treat '无'/'none'/'direct' as empty (direct)."""
     text = (raw or "").strip()
@@ -180,6 +199,14 @@ def is_port_listening(host: str, port: int) -> bool:
         return False
 
 
+def _module_exists(mod: str) -> bool:
+    # find_spec("a.b") raises ModuleNotFoundError when parent package "a" is absent.
+    try:
+        return bool(importlib.util.find_spec(mod))
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def probe_python_modules(python_exe: Path, modules: Sequence[str]) -> dict[str, bool]:
     """Check whether modules are importable in the target Python interpreter."""
     try:
@@ -188,11 +215,14 @@ def probe_python_modules(python_exe: Path, modules: Sequence[str]) -> dict[str, 
         same_python = str(python_exe) == str(sys.executable)
 
     if same_python:
-        return {mod: bool(importlib.util.find_spec(mod)) for mod in modules}
+        return {mod: _module_exists(mod) for mod in modules}
 
     code = (
-        "import importlib.util, json, sys; "
-        "print(json.dumps({m: bool(importlib.util.find_spec(m)) for m in sys.argv[1:]}))"
+        "import importlib.util, json, sys\n"
+        "def has(m):\n"
+        "    try: return bool(importlib.util.find_spec(m))\n"
+        "    except (ModuleNotFoundError, ValueError): return False\n"
+        "print(json.dumps({m: has(m) for m in sys.argv[1:]}))"
     )
     try:
         proc = subprocess.run(
@@ -286,9 +316,9 @@ def patch_astrbot_cmd_config(
         "cx_language_code": effective_lang,
         "proxy": effective_proxy,
         "timeout": 45,
-        "max_system_chars": 2600,
+        "max_system_chars": 6000,
         "max_history_chars": 3500,
-        "modalities": ["text", "image"],
+        "modalities": ["text", "image", "tool_use"],
     }
     if existing_src is None:
         sources.append(src_payload)
@@ -305,7 +335,7 @@ def patch_astrbot_cmd_config(
         "enable": True,
         "provider_source_id": "dialogflow_cx",
         "model": "dialogflow-cx-playbook",
-        "modalities": ["text", "image"],
+        "modalities": ["text", "image", "tool_use"],
     }
     if chat_entry is None:
         providers.append(chat_payload)
@@ -574,8 +604,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="AstrBot 根目录（或设置环境变量 ASTRBOT_ROOT）",
     )
     parser.add_argument("--key-file", default="", help="GCP 服务账号 JSON 本地路径或内联 JSON 文本")
+    parser.add_argument("--console-url", default="", help="Conversational Agents 控制台完整 URL（自动提取 Project/区域/Agent ID）")
     parser.add_argument("--project-id", default="", help="Google Cloud Project ID")
-    parser.add_argument("--agent-id", default="", help="Dialogflow CX Agent ID")
+    parser.add_argument("--agent-id", default="", help="Dialogflow CX Agent ID（也可直接传控制台完整 URL）")
     parser.add_argument("--location", default="", help="Dialogflow CX 区域（默认 global）")
     parser.add_argument("--language-code", default="", help="默认语言代码（默认 zh-cn）")
     parser.add_argument(
@@ -607,11 +638,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(run_doctor(astrbot_dir, proxy_override=args.proxy, webui_port=args.webui_port))
 
     env = load_env_file(REPO_DIR / "config.env")
+    url_parsed = parse_console_url(args.console_url) or parse_console_url(args.agent_id)
+    if url_parsed:
+        env["CX_PROJECT_ID"] = url_parsed["project_id"]
+        env["CX_LOCATION"] = url_parsed["location"]
+        env["CX_AGENT_ID"] = url_parsed["agent_id"]
     if args.key_file.strip():
         env["CX_KEY_FILE"] = args.key_file.strip()
     if args.project_id.strip():
         env["CX_PROJECT_ID"] = args.project_id.strip()
-    if args.agent_id.strip():
+    if args.agent_id.strip() and not parse_console_url(args.agent_id):
         env["CX_AGENT_ID"] = args.agent_id.strip()
     if args.location.strip():
         env["CX_LOCATION"] = args.location.strip()

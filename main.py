@@ -13,7 +13,7 @@ from . import dialogflow_cx_provider as _dcp
     "astrbot_plugin_dialogflow_cx",
     "xiaowiwk",
     "轻量化 Google Cloud Conversational Agents（Dialogflow CX Playbooks）AstrBot 原生模型提供商插件",
-    "0.4.2",
+    "0.4.3",
 )
 class DialogflowCXProviderPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):

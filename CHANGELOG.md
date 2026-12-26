@@ -2,6 +2,15 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.4.3] - 2026-12-27
+
+### 修复与体验优化
+- **打通表情包与生态插件发图/工具调用双通道**：
+  - `modalities` 补齐 `"tool_use"`（`["text", "image", "tool_use"]`），修复 `meme_manager` 等插件按模态校验工具能力时误移除 `send_meme` 工具的问题；
+  - `cx_client.format_chat_prompt` 超长 `system_prompt` 截断改为**首尾保留**，并将默认 `max_system_chars` 提升至 `6000`，避免插件追加在末尾的分类表与发图/工具规则被裁切。
+- **修复裸 Python `--doctor` 探测崩溃**：修复 `scripts/setup_astrbot.py` 在未安装 `google` 父包的纯标准库 Python 中调用 `importlib.util.find_spec("google.oauth2")` 抛出 `ModuleNotFoundError` 的边界缺陷。
+- **极简安装体验与控制台 URL 自动解析**：`scripts/setup_astrbot.py` 新增 `--console-url`（及 `--agent-id` 传入完整 URL）自动提取 `project_id` / `location` / `agent_id`；`README.md` 同步精简为仅需 JSON 密钥的一键提示词模板。
+
 ## [0.4.2] - 2026-12-26
 
 ### 修复与体验优化

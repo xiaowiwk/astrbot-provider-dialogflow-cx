@@ -278,3 +278,16 @@ def test_detect_intent_retries_on_transient_transport_error(
 
     assert reply == "重试成功"
     assert attempts == 2
+
+
+def test_format_chat_prompt_preserves_tail_plugin_instructions() -> None:
+    persona = "人设开头：" + ("性格温柔爱撒娇。" * 200)
+    tail_block = "<!-- meme_manager_prompt:start -->\n[可用分类]\nheart - 比心贴贴\n发送格式：&&heart&&\n<!-- meme_manager_prompt:end -->"
+    prompt = format_chat_prompt(
+        system_prompt=f"{persona}\n\n{tail_block}",
+        current_input="发张比心的图",
+        max_system_chars=1200,
+    )
+    assert "人设开头：" in prompt
+    assert "<!-- meme_manager_prompt:start -->" in prompt
+    assert "&&heart&&" in prompt

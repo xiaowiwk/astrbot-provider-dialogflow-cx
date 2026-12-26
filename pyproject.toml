@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-provider-dialogflow-cx"
-version = "0.4.2"
+version = "0.4.3"
 description = "AstrBot 4.x native provider plugin for Google Cloud Conversational Agents (Dialogflow CX Playbooks)."
 readme = "README.md"
 requires-python = ">=3.12"
