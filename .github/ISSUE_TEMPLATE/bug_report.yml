@@ -1,0 +1,56 @@
+name: Bug Report
+description: 反馈插件报错、断连、联网/看图异常或兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **隐私提醒**：提交前请务必删除任何 GCP 服务账号 JSON 私钥、`client_email`、真实 `project_id`/`agent_id` 以及第三方小模型 API Key！
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简述你遇到了什么问题，以及预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 在 AstrBot 面板启用 ...
+        2. 发送消息 ...
+        3. 出现报错 ...
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: "例如：Windows 11 / Ubuntu 22.04，Python 3.12，AstrBot v4.30.5，插件 v0.4.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: modes
+    attributes:
+      label: 联网 / 看图配置
+      options:
+        - 纯对话（关闭联网与看图）
+        - 内置免 Key 联网搜索
+        - 辅助小模型摘要（请在下文注明模型名）
+        - 本地 OCR 看图
+        - 视觉小模型看图/动图（请在下文注明模型名）
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志与体检输出
+      description: 可附上 `python scripts/setup_astrbot.py --astrbot-dir <目录> --doctor` 或脱敏后的报错堆栈。
+      render: text

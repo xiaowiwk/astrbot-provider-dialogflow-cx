@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2026-12-26
+
+### 新增
+- **联网精读升级**：内置联网搜索支持并发安全精读最多 **3 篇** 公开网页正文（`search_max_articles`，默认 `3`），兼顾信息密度与延迟。
+- **完整开源治理与 CI**：新增 GitHub Actions 自动化测试工作流（`.github/workflows/ci.yml`）、结构化 Issue 表单（自带脱敏提醒）、PR 自检模板、`SECURITY.md` 与 `CONTRIBUTING.md`。
+- **长期维护手册**：新增 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 并升级 `AGENTS.md`，系统沉淀架构数据流、核心不变量、历史踩坑排障表与发版 SOP，方便后续开发者与 AI 助手接手。
+- **开箱体验文档完善**：`README.md` 补全 3 个 Google Cloud 官方直达链接、一键交由本地 AI 助手自动安装的提示词模板，以及带作者署名的推荐搭配 AstrBot 开源生态清单。
+
 ## [0.4.0] - 2026-12-25
 
 ### 新增
