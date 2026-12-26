@@ -90,9 +90,10 @@ flowchart TD
 
 ## 6. 发版与仓库管理 SOP
 
-1. 同步更新以下 3 处的版本号（遵循 SemVer）：
+1. 同步更新以下 4 处的版本号（遵循 SemVer）：
    - `metadata.yaml` (`version`)
    - `pyproject.toml` (`version`)
+   - `main.py` (`@register` 版本号)
    - `CHANGELOG.md`（写清新增、修复与破坏性变更）
 2. 跑通第 5 节全部测试 + 隐私检查，确认 GitHub Actions `CI` 工作流为绿色。
 3. 推送 `main` 后打语义化 Tag（例如 `v0.4.1`）并创建对应的 GitHub Release，Release Notes 直接提炼自 `CHANGELOG.md`。

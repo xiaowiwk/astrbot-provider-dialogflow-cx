@@ -75,16 +75,22 @@
 
 ---
 
-## 自动化挂接与体检脚本（可选）
+## 自动化挂接与体检脚本（可选，裸 Python 可直接运行）
+
+`scripts/setup_astrbot.py` 启动时不依赖任何第三方包，支持直接通过命令行参数传入 GCP 凭据（也兼容仓库根目录的 `config.env`），并会自动向 AstrBot 的 Python 环境安装核心依赖（`google-auth` / `httpx` / `requests`）：
 
 ```bash
-# 1. 只读预览将执行的配置变更
-python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> --dry-run
+# 1. 只读预览将执行的配置变更（不改文件、不装依赖）
+python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> \
+  --key-file <JSON路径> --project-id <Project ID> --agent-id <Agent ID> \
+  --proxy <代理地址或填无> --dry-run
 
-# 2. 自动联接插件并备份/更新 AstrBot 配置
-python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> --install-extras
+# 2. 自动联接插件、向 AstrBot 环境安装核心+可选依赖并备份/更新配置
+python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> \
+  --key-file <JSON路径> --project-id <Project ID> --agent-id <Agent ID> \
+  --proxy <代理地址或填无> --install-extras
 
-# 3. 运行脱敏环境与实时连通性体检
+# 3. 运行脱敏环境与实时连通性体检（自动探测 AstrBot 的 Python 环境）
 python scripts/setup_astrbot.py --astrbot-dir <AstrBot目录> --doctor
 ```
 

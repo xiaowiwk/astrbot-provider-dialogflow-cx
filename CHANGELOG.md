@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.4.2] - 2026-12-26
+
+### 修复与体验优化
+- **一键脚本支持纯标准库启动**：移除 `scripts/setup_astrbot.py` 顶层对 `cx_client` 第三方包的强依赖，新机器使用系统默认 Python 即可直接运行 `--dry-run`、自动装依赖与 `--doctor` 体检，彻底消除“先有鸡还是先有蛋”的导入报错。
+- **补全部署脚本 CLI 直传参数**：新增 `--key-file`、`--project-id`、`--agent-id`、`--location`、`--language-code`、`--webui-port`、`--skip-deps` 参数，并支持 `--proxy 无/direct` 直连归一化与从服务账号 JSON 自动补全 `project_id`；同步修复无 `config.env` 重跑时误覆盖已有 `cx_key_file` 的问题。
+- **拆清核心依赖与可选依赖并精准体检 AstrBot 环境**：默认部署自动向 AstrBot 的 Python 环境安装核心依赖（`google-auth` / `httpx` / `requests`），`--install-extras` 额外安装 `ddgs` 与 `rapidocr-onnxruntime`；`--doctor` 改为直接探测 AstrBot 虚拟环境，且可选依赖/WebUI 未启动项以 `[INFO]` 提示不再误判体检失败。
+- **版本号与发版 SOP 对齐**：同步 `main.py`、`metadata.yaml`、`pyproject.toml` 版本号一致，并在 `docs/MAINTENANCE.md` 与单元测试中加入版本号一致性校验。
+
 ## [0.4.1] - 2026-12-26
 
 ### 新增
